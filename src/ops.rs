@@ -35,6 +35,7 @@ pub struct Ops {
     pub decoder_group_batch: usize,
     winograd_weights: RefCell<HashMap<String, Tensor<3>>>,
     winograd_weight_bytes: Cell<usize>,
+    sparse_tiles: RefCell<HashMap<usize, Tensor<1>>>,
     direct_pending_layers: Cell<usize>,
     direct_pending_bytes: Cell<usize>,
     routes: RefCell<BTreeMap<&'static str, u64>>,
@@ -156,7 +157,10 @@ impl Ops {
                         transposed[col * o + row] = v[row_off + col];
                     }
                 }
-                if name.ends_with(".fc_k.weight") || name.ends_with(".fc_v.weight") {
+                if name.ends_with(".fc_k.weight")
+                    || name.ends_with(".fc_v.weight")
+                    || name.ends_with(".fc_q.weight")
+                {
                     raw_linear.insert(name, (i, o, transposed));
                     continue;
                 }
@@ -177,8 +181,10 @@ impl Ops {
             weights.insert(name, (shape, tensor));
         }
 
-        // Pack paired MAB (fc_k, fc_v) weights into a single [i, 2 * o] GEMM weight tensor
-        // with zero additional VRAM compared to storing fc_k and fc_v separately.
+        // Pack paired MAB (fc_q, fc_k, fc_v) weights:
+        // - For self-attention MABs without ln0/bias, fuse [fc_q | fc_k | fc_v] into [i, 3 * o]
+        //   for a single QKV GEMM.
+        // - Otherwise fuse [fc_k | fc_v] into [i, 2 * o] and keep fc_q separate.
         let k_keys: Vec<String> = raw_linear
             .keys()
             .filter(|k| k.ends_with(".fc_k.weight"))
@@ -187,17 +193,45 @@ impl Ops {
         for k_name in k_keys {
             let prefix = k_name.strip_suffix(".fc_k.weight").unwrap();
             let v_name = format!("{prefix}.fc_v.weight");
+            let q_name = format!("{prefix}.fc_q.weight");
             let (i, o, vk) = raw_linear.remove(&k_name).unwrap();
             let (iv, ov, vv) = raw_linear.remove(&v_name).unwrap();
             debug_assert_eq!((i, o), (iv, ov));
-            let mut fused = Vec::with_capacity(i * 2 * o);
-            for row in 0..i {
-                fused.extend_from_slice(&vk[row * o..(row + 1) * o]);
-                fused.extend_from_slice(&vv[row * o..(row + 1) * o]);
+            let can_fuse_qkv = prefix != "glc_aggregation.aggregation.dec.0.mab"
+                && !weights.contains_key(&format!("{prefix}.ln0.weight"))
+                && !weights.contains_key(&format!("{prefix}.fc_q.bias"))
+                && !weights.contains_key(&format!("{prefix}.fc_k.bias"))
+                && !weights.contains_key(&format!("{prefix}.fc_v.bias"))
+                && raw_linear
+                    .get(&q_name)
+                    .is_some_and(|&(iq, oq, _)| iq == i && oq == o);
+            if can_fuse_qkv {
+                let (_, _, vq) = raw_linear.remove(&q_name).unwrap();
+                let mut fused = Vec::with_capacity(i * 3 * o);
+                for row in 0..i {
+                    fused.extend_from_slice(&vq[row * o..(row + 1) * o]);
+                    fused.extend_from_slice(&vk[row * o..(row + 1) * o]);
+                    fused.extend_from_slice(&vv[row * o..(row + 1) * o]);
+                }
+                let n = fused.len();
+                let tensor = upload(fused, [n], &device, dtype);
+                weights.insert(format!("{prefix}.fc_qkv.weight"), (vec![i, 3 * o], tensor));
+            } else {
+                let mut fused = Vec::with_capacity(i * 2 * o);
+                for row in 0..i {
+                    fused.extend_from_slice(&vk[row * o..(row + 1) * o]);
+                    fused.extend_from_slice(&vv[row * o..(row + 1) * o]);
+                }
+                let n = fused.len();
+                let tensor = upload(fused, [n], &device, dtype);
+                weights.insert(format!("{prefix}.fc_kv.weight"), (vec![i, 2 * o], tensor));
             }
-            let n = fused.len();
-            let tensor = upload(fused, [n], &device, dtype);
-            weights.insert(format!("{prefix}.fc_kv.weight"), (vec![i, 2 * o], tensor));
+        }
+        // Upload any remaining fc_q weights (e.g. dec.0.mab or MABs with ln0).
+        for (name, (i, o, vq)) in raw_linear {
+            let n = vq.len();
+            let tensor = upload(vq, [n], &device, dtype);
+            weights.insert(name, (vec![i, o], tensor));
         }
 
         // Precompute static DINO prefix tokens ([cls + pos[0], reg]) and patch pos_embed
@@ -313,6 +347,7 @@ impl Ops {
             decoder_group_batch: 8,
             winograd_weights: RefCell::new(HashMap::new()),
             winograd_weight_bytes: Cell::new(0),
+            sparse_tiles: RefCell::new(HashMap::new()),
             direct_pending_layers: Cell::new(0),
             direct_pending_bytes: Cell::new(0),
             wide_wavelet_fusion: false,
@@ -353,6 +388,14 @@ impl Ops {
 
     pub fn has(&self, key: &str) -> bool {
         self.weights.contains_key(key)
+    }
+
+    pub fn set_sparse_tiles(&self, tiles: HashMap<usize, Tensor<1>>) {
+        *self.sparse_tiles.borrow_mut() = tiles;
+    }
+
+    pub fn clear_sparse_tiles(&self) {
+        self.sparse_tiles.borrow_mut().clear();
     }
 
     pub fn linear(&self, x: Tensor<3>, p: &str) -> Tensor<3> {
@@ -666,12 +709,23 @@ impl Ops {
                     self.winograd_weight_bytes
                         .set(self.winograd_weight_bytes.get() + weight_bytes);
                 }
+                let active = if h == w {
+                    self.sparse_tiles.borrow().get(&h).cloned()
+                } else {
+                    None
+                };
+                let total_tiles = if let Some(ref a) = active {
+                    b * a.dims()[0]
+                } else {
+                    b * h.div_ceil(2) * w.div_ceil(2)
+                };
                 let limit = (self.conv_workspace_mib * 1024 * 1024 / (16 * c * bytes))
                     .max(1)
-                    .min((b * h.div_ceil(2) * w.div_ceil(2)).next_power_of_two());
+                    .min(total_tiles.next_power_of_two());
                 let rows = 1usize << limit.ilog2();
                 let bias_key = format!("{p}.bias");
                 let bias = self.has(&bias_key).then(|| self.w::<1>(&bias_key));
+                let is_sparse = active.is_some();
                 if let Some(out) = crate::winograd::forward(
                     x.clone(),
                     transformed,
@@ -680,12 +734,20 @@ impl Ops {
                     in_leaky,
                     leaky,
                     residual.clone(),
+                    active,
                 ) {
                     *self
                         .routes
                         .borrow_mut()
                         .entry("winograd_layers")
                         .or_default() += 1;
+                    if is_sparse {
+                        *self
+                            .routes
+                            .borrow_mut()
+                            .entry("sparse_winograd_layers")
+                            .or_default() += 1;
+                    }
                     self.submit_direct_workspace(rows * 16 * (c + o) * bytes);
                     return out;
                 }

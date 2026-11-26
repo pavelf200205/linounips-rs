@@ -613,7 +613,18 @@ impl Network {
             && fg_feature_bytes <= 512 * 1024 * 1024
             && foreground.len() < 512 * 512
             && !self.ops.reference_kernels;
+        let sparse_map = if !self.ops.reference_kernels
+            && self.ops.winograd_convolutions
+            && self.ops.device_resident
+            && !foreground.is_empty()
+            && foreground.len() < 512 * 512
+        {
+            build_sparse_tile_map(foreground, &self.ops.device)
+        } else {
+            std::collections::HashMap::new()
+        };
         let stages = self.backbone(images, "canonical", can_resident);
+        self.ops.set_sparse_tiles(sparse_map);
         crate::progress::message(format!(
             "  [canonical] running multi-scale fusion ({n_lights} lights)..."
         ));
@@ -753,6 +764,7 @@ impl Network {
                 }
             }
         }
+        self.ops.clear_sparse_tiles();
         if can_resident && device_lights.len() == n_lights {
             drop(stages);
             drop(canonical_gpu);
@@ -760,6 +772,32 @@ impl Network {
         } else {
             EncodedFeatures::Host(result)
         }
+    }
+
+    fn mab_self(&self, x: Tensor<3>, p: &str, normal: bool, valid_m: usize) -> Tensor<3> {
+        if self.ops.has(&format!("{p}.fc_qkv.weight")) {
+            let [b, n, _] = x.dims();
+            let qkv = self.ops.linear(x, &format!("{p}.fc_qkv"));
+            let c = qkv.dims()[2] / 3;
+            let d = c / 8;
+            let q = qkv.clone().slice([0..b, 0..n, 0..c]);
+            let kv = qkv.slice([0..b, 0..n, c..3 * c]);
+            let o = self.ops.mab_attention(
+                q,
+                kv,
+                8,
+                1.0 / (if normal { c } else { d } as f64).sqrt(),
+                valid_m,
+            );
+            let z = if self.ops.has(&format!("{p}.ln1.weight")) {
+                self.ops.norm(o.clone(), &format!("{p}.ln1"), 1e-5)
+            } else {
+                o.clone()
+            };
+            let z = self.ops.linear_gelu(z, &format!("{p}.fc_o1"));
+            return self.ops.linear_residual(z, &format!("{p}.fc_o2"), o, None);
+        }
+        self.mab(x.clone(), x, p, normal, valid_m)
     }
 
     fn mab(&self, x: Tensor<3>, y: Tensor<3>, p: &str, normal: bool, valid_m: usize) -> Tensor<3> {
@@ -863,8 +901,7 @@ impl Network {
         );
         let mut x = rgb.clone() + features;
         for i in 0..2 {
-            x = self.mab(
-                x.clone(),
+            x = self.mab_self(
                 x,
                 &format!("glc_upsample.comm.enc.{i}.mab"),
                 true,
@@ -873,8 +910,7 @@ impl Network {
         }
         x = rgb + x;
         for i in 0..3 {
-            x = self.mab(
-                x.clone(),
+            x = self.mab_self(
                 x,
                 &format!("glc_aggregation.aggregation.enc.{i}.mab"),
                 true,
@@ -895,8 +931,7 @@ impl Network {
             )
             .reshape([group_count, pad_pixels, 384]);
         for i in 0..2 {
-            x = self.mab(
-                x.clone(),
+            x = self.mab_self(
                 x,
                 &format!("regressor.comm.enc.{i}.mab"),
                 false,
@@ -988,6 +1023,81 @@ impl Network {
 enum EitherStage {
     Host(Packed),
     Device(Tensor<4>),
+}
+
+/// Build active 2x2 Winograd tile index tensors for resolutions `256` (`128x128` tiles)
+/// and `128` (`64x64` tiles), dilated by `r_tiles = 6` to preserve exact receptive-field
+/// outputs for every foreground pixel through all downstream fusion + 21x21 Gaussian layers.
+fn build_sparse_tile_map(
+    foreground: &[usize],
+    device: &burn::tensor::Device,
+) -> std::collections::HashMap<usize, Tensor<1>> {
+    use burn::tensor::{FloatDType, TensorCreationOptions, TensorData};
+    let mut map = std::collections::HashMap::new();
+    for &(res, shift, r_tiles) in &[(256usize, 2usize, 6isize), (128usize, 3usize, 6isize)] {
+        let grid = res / 2;
+        let mut base = vec![false; grid * grid];
+        for &px in foreground {
+            let ty = (px / 512) >> shift;
+            let tx = (px % 512) >> shift;
+            base[ty * grid + tx] = true;
+        }
+        // Separable 1D horizontal + vertical dilation in O(grid^2).
+        let mut horiz = vec![false; grid * grid];
+        for y in 0..grid {
+            let row = y * grid;
+            let mut active = 0isize;
+            for x in 0..=(r_tiles as usize).min(grid - 1) {
+                if base[row + x] {
+                    active += 1;
+                }
+            }
+            for x in 0..grid {
+                horiz[row + x] = active > 0;
+                let rem = x as isize - r_tiles;
+                if rem >= 0 && base[row + rem as usize] {
+                    active -= 1;
+                }
+                let add = x as isize + r_tiles + 1;
+                if add < grid as isize && base[row + add as usize] {
+                    active += 1;
+                }
+            }
+        }
+        let mut indices: Vec<f32> = Vec::new();
+        for x in 0..grid {
+            let mut active = 0isize;
+            for y in 0..=(r_tiles as usize).min(grid - 1) {
+                if horiz[y * grid + x] {
+                    active += 1;
+                }
+            }
+            for y in 0..grid {
+                if active > 0 {
+                    indices.push((y * grid + x) as f32);
+                }
+                let rem = y as isize - r_tiles;
+                if rem >= 0 && horiz[rem as usize * grid + x] {
+                    active -= 1;
+                }
+                let add = y as isize + r_tiles + 1;
+                if add < grid as isize && horiz[add as usize * grid + x] {
+                    active += 1;
+                }
+            }
+        }
+        // Sort into row-major spatial order for coalesced global memory reads/writes.
+        indices.sort_by(|a, b| a.total_cmp(b));
+        if !indices.is_empty() && indices.len() * 10 <= 8 * grid * grid {
+            let len = indices.len();
+            let t = Tensor::<1>::from_data(
+                TensorData::new(indices, [len]),
+                TensorCreationOptions::new(device.clone()).with_dtype(FloatDType::F32.into()),
+            );
+            map.insert(res, t);
+        }
+    }
+    map
 }
 
 // Haar signs follow PyWavelets db1: LL, high-Y/low-X, low-Y/high-X, HH.

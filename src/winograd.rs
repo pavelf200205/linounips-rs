@@ -75,9 +75,11 @@ fn get_contig(
 #[cube(launch)]
 fn transform_input<F: Float>(
     x: &Tensor<F>,
+    active_tiles: &Tensor<f32>,
     out: &mut Tensor<F>,
     start: usize,
     #[comptime] in_leaky: bool,
+    #[comptime] sparse: bool,
 ) {
     let i = usize::cast_from(ABSOLUTE_POS_X + ABSOLUTE_POS_Y * CUBE_COUNT_X * CUBE_DIM_X);
     let channels = x.shape(1);
@@ -90,9 +92,24 @@ fn transform_input<F: Float>(
         let w = x.shape(3);
         let th = (h + 1usize) / 2usize;
         let tw = (w + 1usize) / 2usize;
-        let batch = tile / (th * tw);
-        let ty = (tile / tw) % th;
-        let tx = tile % tw;
+        let batch = if sparse {
+            tile / active_tiles.shape(0)
+        } else {
+            tile / (th * tw)
+        };
+        let mut ty = 0usize;
+        let mut tx = 0usize;
+        if sparse {
+            let num_active = active_tiles.shape(0);
+            if batch < x.shape(0) {
+                let spatial = usize::cast_from(active_tiles[tile % num_active]);
+                ty = spatial / tw;
+                tx = spatial % tw;
+            }
+        } else {
+            ty = (tile / tw) % th;
+            tx = tile % tw;
+        }
         let valid_b = batch < x.shape(0);
         let s2 = x.stride(2);
         let s3 = x.stride(3);
@@ -141,12 +158,14 @@ fn inverse_output<F: Float>(
     x: &Tensor<F>,
     bias: &Tensor<F>,
     residual: &Tensor<F>,
+    active_tiles: &Tensor<f32>,
     out: &mut Tensor<F>,
     start: usize,
     count: usize,
     #[comptime] has_bias: bool,
     #[comptime] leaky: bool,
     #[comptime] has_residual: bool,
+    #[comptime] sparse: bool,
 ) {
     let i = usize::cast_from(ABSOLUTE_POS_X + ABSOLUTE_POS_Y * CUBE_COUNT_X * CUBE_DIM_X);
     let channels = out.shape(1);
@@ -158,9 +177,24 @@ fn inverse_output<F: Float>(
         let w = out.shape(3);
         let th = (h + 1usize) / 2usize;
         let tw = (w + 1usize) / 2usize;
-        let batch = tile / (th * tw);
-        let ty = (tile / tw) % th;
-        let tx = tile % tw;
+        let batch = if sparse {
+            tile / active_tiles.shape(0)
+        } else {
+            tile / (th * tw)
+        };
+        let mut ty = 0usize;
+        let mut tx = 0usize;
+        if sparse {
+            let num_active = active_tiles.shape(0);
+            if batch < out.shape(0) {
+                let spatial = usize::cast_from(active_tiles[tile % num_active]);
+                ty = spatial / tw;
+                tx = spatial % tw;
+            }
+        } else {
+            ty = (tile / tw) % th;
+            tx = tile % tw;
+        }
         let s0 = x.stride(0);
         let x_base = ch * x.stride(1) + column;
         let mut t = Array::<f32>::new(8usize);
@@ -278,6 +312,7 @@ struct ConvOp {
     in_leaky: bool,
     leaky: bool,
     has_residual: bool,
+    sparse: bool,
 }
 impl Operation<FusionCubeRuntime> for ConvOp {
     fn execute(
@@ -295,13 +330,25 @@ impl Operation<FusionCubeRuntime> for ConvOp {
             w.clone()
         };
         let residual = if self.has_residual {
-            get_contig(handles, &self.desc.inputs[next_input])
+            let t = get_contig(handles, &self.desc.inputs[next_input]);
+            next_input += 1;
+            t
         } else {
             x.clone()
         };
+        let client = x.client.clone();
+        let active_tiles = if self.sparse {
+            get_contig(handles, &self.desc.inputs[next_input])
+        } else {
+            empty_device_contiguous_dtype(
+                client.clone(),
+                x.device.clone(),
+                Shape::new([1]),
+                DType::F32,
+            )
+        };
         let [b, c, h, ww] = x.meta.shape().dims::<4>();
         let o = w.meta.shape().dims::<3>()[1];
-        let client = x.client.clone();
         let output = empty_device_contiguous_dtype(
             client.clone(),
             x.device.clone(),
@@ -320,7 +367,11 @@ impl Operation<FusionCubeRuntime> for ConvOp {
             Shape::new([16, o, self.rows]),
             x.dtype,
         );
-        let tiles = b * h.div_ceil(2) * ww.div_ceil(2);
+        let tiles = if self.sparse {
+            b * active_tiles.meta.shape().dims::<1>()[0]
+        } else {
+            b * h.div_ceil(2) * ww.div_ceil(2)
+        };
         let dim = CubeDim::new_1d(256);
         for start in (0..tiles).step_by(self.rows) {
             let count = self.rows.min(tiles - start);
@@ -337,9 +388,11 @@ impl Operation<FusionCubeRuntime> for ConvOp {
                         input_grid,
                         dim,
                         x.clone().into_tensor_arg(),
+                        active_tiles.clone().into_tensor_arg(),
                         packed.clone().into_tensor_arg(),
                         start,
                         self.in_leaky,
+                        self.sparse,
                     )
                 };
             }
@@ -371,12 +424,14 @@ impl Operation<FusionCubeRuntime> for ConvOp {
                         product.clone().into_tensor_arg(),
                         bias.clone().into_tensor_arg(),
                         residual.clone().into_tensor_arg(),
+                        active_tiles.clone().into_tensor_arg(),
                         output.clone().into_tensor_arg(),
                         start,
                         count,
                         self.has_bias,
                         self.leaky,
                         self.has_residual,
+                        self.sparse,
                     )
                 };
             }
@@ -422,6 +477,7 @@ pub fn forward(
     in_leaky: bool,
     leaky: bool,
     residual: Option<BurnTensor<4>>,
+    active_tiles: Option<BurnTensor<1>>,
 ) -> Option<BurnTensor<4>> {
     let [b, _, h, w] = x.dims();
     let o = weights.dims()[1];
@@ -430,12 +486,16 @@ pub fn forward(
     let client = x.client.clone();
     let has_bias = bias.is_some();
     let has_residual = residual.is_some();
+    let sparse = active_tiles.is_some();
     let mut inputs = vec![x.into_ir(), weights.into_ir()];
     if let Some(bias) = bias {
         inputs.push(bias.inner().try_into_primitive::<Gpu>().ok()?.into_ir());
     }
     if let Some(res) = residual {
         inputs.push(res.inner().try_into_primitive::<Gpu>().ok()?.into_ir());
+    }
+    if let Some(tiles) = active_tiles {
+        inputs.push(tiles.inner().try_into_primitive::<Gpu>().ok()?.into_ir());
     }
     let out = TensorIr::uninit(
         client.create_empty_handle(),
@@ -448,10 +508,11 @@ pub fn forward(
         in_leaky as usize,
         leaky as usize,
         has_residual as usize,
+        sparse as usize,
     ]
     .map(|n| ScalarIr::UInt(n as u64))
     .to_vec();
-    let desc = CustomOpIr::with_scalars("lino_winograd_conv_v2", &inputs, &[out], scalars);
+    let desc = CustomOpIr::with_scalars("lino_winograd_conv_v3", &inputs, &[out], scalars);
     let [out] = client
         .register(
             StreamId::current(),
@@ -463,6 +524,7 @@ pub fn forward(
                 in_leaky,
                 leaky,
                 has_residual,
+                sparse,
             },
         )
         .outputs();

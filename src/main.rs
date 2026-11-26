@@ -482,6 +482,7 @@ fn main() -> Result<()> {
     let total_views = objects.len();
     type PrefetchedView = std::thread::JoinHandle<(Result<Input>, Rng, f64)>;
     let mut prefetched_view: Option<PrefetchedView> = None;
+    let mut pending_save: Option<std::thread::JoinHandle<Result<()>>> = None;
     for view_index in 0..total_views {
         let object = &objects[view_index];
         let dir = if batch {
@@ -827,9 +828,6 @@ fn main() -> Result<()> {
             maps.len(),
             dir.display()
         ));
-        for map in &maps {
-            output::save(map, &input, &dir, &formats)?;
-        }
         let metadata = serde_json::json!({"revision":env!("LINO_REVISION"),"upstream":"4ddb4113d0196b853978d2cc72de582611b01ebd","model":model,"mode":format!("{mode:?}"),"precision":format!("{dtype:?}"),"device":format!("{:?}",net.ops.device.identity()),"images":n,"size":input.size,"files":input.files,"roi":input.roi,"normalization":normalization,"seed":seed,"pixel_batch":cli.pixel_batch,"encoder_batch":encoder_batch,"score_budget_mib":cli.score_budget_mib,"inflight_mib":cli.inflight_mib,"reference_kernels":cli.reference_kernels,"attention_dispatch_totals":fast_attention::stats(),"operation_timings":net.ops.timing_report(),"input_seconds":input_seconds,"inference_seconds":inference_seconds,"seconds":start.elapsed().as_secs_f64(),"material_mapping":"clamp(raw,-1,1)*0.5+0.5; diffuse is upstream baseColor","normal_axes":"upstream xyz","formats":formats});
         let mut metadata = metadata;
         metadata["profile_schema_version"] = serde_json::json!(2);
@@ -867,23 +865,45 @@ fn main() -> Result<()> {
         } else {
             "asynchronous inclusive CPU wall time; readbacks include queued GPU work; nested spans overlap"
         });
-        std::fs::write(
-            dir.join("metadata.json"),
-            serde_json::to_vec_pretty(&metadata)?,
-        )?;
-        if cli.verbose {
+        let profile_json = cli.verbose.then(|| {
+            serde_json::json!({"blocks":profile,"operations":net.ops.timing_report(),"profile_sync":cli.profile_sync,"memory":net.ops.memory_report(),"timing_kind":metadata["timing_kind"]})
+        });
+        if let Some(handle) = pending_save.take() {
+            handle.join().expect("output writer worker panicked")?;
+        }
+        let dir_display = dir.display().to_string();
+        if view_index + 1 < total_views {
+            let save_formats = formats.clone();
+            pending_save = Some(std::thread::spawn(move || -> Result<()> {
+                for map in &maps {
+                    output::save(map, &input, &dir, &save_formats)?;
+                }
+                std::fs::write(
+                    dir.join("metadata.json"),
+                    serde_json::to_vec_pretty(&metadata)?,
+                )?;
+                if let Some(pj) = profile_json {
+                    std::fs::write(dir.join("profile.json"), serde_json::to_vec_pretty(&pj)?)?;
+                }
+                Ok(())
+            }));
+        } else {
+            for map in &maps {
+                output::save(map, &input, &dir, &formats)?;
+            }
             std::fs::write(
-                dir.join("profile.json"),
-                serde_json::to_vec_pretty(
-                    &serde_json::json!({"blocks":profile,"operations":net.ops.timing_report(),"profile_sync":cli.profile_sync,"memory":net.ops.memory_report(),"timing_kind":metadata["timing_kind"]}),
-                )?,
+                dir.join("metadata.json"),
+                serde_json::to_vec_pretty(&metadata)?,
             )?;
+            if let Some(pj) = profile_json {
+                std::fs::write(dir.join("profile.json"), serde_json::to_vec_pretty(&pj)?)?;
+            }
         }
         view_progress.finish();
-        println!(
-            "Saved {} ({inference_seconds:.2}s inference)",
-            dir.display()
-        );
+        println!("Saved {dir_display} ({inference_seconds:.2}s inference)");
+    }
+    if let Some(handle) = pending_save.take() {
+        handle.join().expect("output writer worker panicked")?;
     }
     Ok(())
 }
