@@ -29,6 +29,10 @@ pub struct Ops {
     pub packed_attention: bool,
     pub packed_pbr_heads: bool,
     pub fused_pbr_projection: bool,
+    pub fast_flash_tiles: bool,
+    pub device_resident: bool,
+    pub fusion_batch: usize,
+    pub decoder_group_batch: usize,
     winograd_weights: RefCell<HashMap<String, Tensor<3>>>,
     winograd_weight_bytes: Cell<usize>,
     direct_pending_layers: Cell<usize>,
@@ -303,6 +307,10 @@ impl Ops {
             packed_attention: true,
             packed_pbr_heads: pack_pbr,
             fused_pbr_projection: true,
+            fast_flash_tiles: true,
+            device_resident: true,
+            fusion_batch: 9,
+            decoder_group_batch: 8,
             winograd_weights: RefCell::new(HashMap::new()),
             winograd_weight_bytes: Cell::new(0),
             direct_pending_layers: Cell::new(0),
@@ -386,6 +394,42 @@ impl Ops {
             3 => activation::leaky_relu(y, 0.01),
             _ => y,
         }
+    }
+
+    pub fn linear_residual(
+        &self,
+        x: Tensor<3>,
+        p: &str,
+        residual: Tensor<3>,
+        scale_key: Option<&str>,
+    ) -> Tensor<3> {
+        let _timer = self.span("linear");
+        let [b, n, c] = x.dims();
+        let w: Tensor<2> = self.w(&format!("{p}.weight"));
+        let o = w.dims()[1];
+        let _detail = self
+            .profile_sync
+            .then(|| self.span(&format!("linear/{p}/{b}x{n}x{c}x{o}")));
+        let bias_key = format!("{p}.bias");
+        let bias = self.has(&bias_key).then(|| self.w::<1>(&bias_key));
+        let scale = scale_key.map(|k| self.w::<1>(k));
+        if self.native_linears && !self.reference_kernels {
+            if let Some(out) = crate::native_linear::forward_residual(
+                x.clone(),
+                w.clone(),
+                bias.clone(),
+                scale.clone(),
+                residual.clone(),
+            ) {
+                *self.routes.borrow_mut().entry("native_linear").or_default() += 1;
+                return out;
+            }
+        }
+        let mut y = module::linear(x.reshape([b * n, c]), w, bias).reshape([b, n, o]);
+        if let Some(s) = scale {
+            y = y * s.reshape([1, 1, o]);
+        }
+        residual + y
     }
 
     pub fn mab_attention(
@@ -519,13 +563,19 @@ impl Ops {
     fn submit_direct_workspace(&self, bytes: usize) {
         let layers = self.direct_pending_layers.get() + 1;
         let pending = self.direct_pending_bytes.get().saturating_add(bytes);
-        if (self.conv_layer_window > 0 && layers >= self.conv_layer_window)
-            || pending >= self.inflight_mib * 1024 * 1024
+        if self.conv_layer_window > 0
+            && (layers >= self.conv_layer_window || pending >= self.inflight_mib * 1024 * 1024)
         {
             let _timer = self.span("conv/direct_window_wait");
             self.device
                 .sync()
                 .expect("bounded direct convolution window");
+            self.direct_pending_layers.set(0);
+            self.direct_pending_bytes.set(0);
+        } else if self.conv_layer_window == 0 && pending >= self.inflight_mib * 1024 * 1024 {
+            self.device
+                .flush()
+                .expect("direct convolution stream flush");
             self.direct_pending_layers.set(0);
             self.direct_pending_bytes.set(0);
         } else {
@@ -754,9 +804,14 @@ impl Ops {
             .profile_sync
             .then(|| self.span(&format!("attention/{b}x{h}x{n}x{m}x{d}/valid{valid_m}")));
         if self.flash_attention && !self.reference_kernels && m > 64 {
-            if let Some(out) =
-                crate::flash_attention::forward(q.clone(), k.clone(), v.clone(), scale, valid_m)
-            {
+            if let Some(out) = crate::flash_attention::forward(
+                q.clone(),
+                k.clone(),
+                v.clone(),
+                scale,
+                valid_m,
+                self.fast_flash_tiles,
+            ) {
                 *self
                     .routes
                     .borrow_mut()
@@ -1272,7 +1327,7 @@ impl Ops {
     }
 
     pub fn experiment_report(&self) -> serde_json::Value {
-        serde_json::json!({"gemm_convolutions":self.gemm_convolutions,"fused_resize_conv":self.fused_resize_conv,"flash_attention":self.flash_attention,"wide_wavelet_fusion":self.wide_wavelet_fusion,"conv_workspace_mib":self.conv_workspace_mib,"conv_queue_depth":self.conv_queue_depth,"attention_query_chunk":self.attention_query_chunk,"mlp_chunk_tokens":self.mlp_chunk_tokens,"pool_cache_mib":self.pool_cache_mib,"direct_convolutions":self.direct_convolutions,"fused_conv_activation":self.fused_conv_activation,"conv_layer_window":self.conv_layer_window,"winograd_convolutions":self.winograd_convolutions,"winograd_cached_weight_bytes":self.winograd_weight_bytes.get(),"native_linears":self.native_linears,"packed_attention":self.packed_attention,"packed_pbr_heads":self.packed_pbr_heads,"fused_pbr_projection":self.fused_pbr_projection,"routes":*self.routes.borrow()})
+        serde_json::json!({"gemm_convolutions":self.gemm_convolutions,"fused_resize_conv":self.fused_resize_conv,"flash_attention":self.flash_attention,"fast_flash_tiles":self.fast_flash_tiles,"device_resident":self.device_resident,"fusion_batch":self.fusion_batch,"decoder_group_batch":self.decoder_group_batch,"wide_wavelet_fusion":self.wide_wavelet_fusion,"conv_workspace_mib":self.conv_workspace_mib,"conv_queue_depth":self.conv_queue_depth,"attention_query_chunk":self.attention_query_chunk,"mlp_chunk_tokens":self.mlp_chunk_tokens,"pool_cache_mib":self.pool_cache_mib,"direct_convolutions":self.direct_convolutions,"fused_conv_activation":self.fused_conv_activation,"conv_layer_window":self.conv_layer_window,"winograd_convolutions":self.winograd_convolutions,"winograd_cached_weight_bytes":self.winograd_weight_bytes.get(),"native_linears":self.native_linears,"packed_attention":self.packed_attention,"packed_pbr_heads":self.packed_pbr_heads,"fused_pbr_projection":self.fused_pbr_projection,"routes":*self.routes.borrow()})
     }
 
     pub fn timing_summary(&self) -> String {

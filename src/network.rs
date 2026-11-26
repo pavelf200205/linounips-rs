@@ -20,6 +20,16 @@ pub struct Predictions {
     pub maps: Vec<(String, usize)>,
 }
 
+pub enum EncodedFeatures {
+    Host(Vec<Packed>),
+    Device(Tensor<3>),
+}
+
+enum StageStore {
+    Host(Vec<Packed>),
+    Device(Vec<Tensor<4>>),
+}
+
 impl Network {
     fn block(
         &self,
@@ -49,15 +59,12 @@ impl Network {
                 .rotary_cached(k, Some(pos_key), Some(32), pos_slice);
         }
         let attn = self.ops.attention(q, k, v, 1.0 / 8.0);
-        let ls1 = self
-            .ops
-            .w::<1>(&format!("{p}.ls1.gamma"))
-            .reshape([1, 1, c]);
-        let x = x + self.ops.linear(attn, &format!("{p}.attn.proj")) * ls1;
-        let ls2 = self
-            .ops
-            .w::<1>(&format!("{p}.ls2.gamma"))
-            .reshape([1, 1, c]);
+        let x = self.ops.linear_residual(
+            attn,
+            &format!("{p}.attn.proj"),
+            x,
+            Some(&format!("{p}.ls1.gamma")),
+        );
         let step = ((self.ops.inflight_mib * 1024 * 1024 / (b.max(1) * c * 16)) / 512 * 512)
             .clamp(512, 4096);
         let step = if self.ops.mlp_chunk_tokens > 0 {
@@ -68,8 +75,12 @@ impl Network {
         if n <= step {
             let y = self.ops.norm(x.clone(), &format!("{p}.norm2"), eps);
             let y = self.ops.linear_gelu(y, &format!("{p}.mlp.fc1"));
-            let y = self.ops.linear(y, &format!("{p}.mlp.fc2")) * ls2;
-            return x + y;
+            return self.ops.linear_residual(
+                y,
+                &format!("{p}.mlp.fc2"),
+                x,
+                Some(&format!("{p}.ls2.gamma")),
+            );
         }
         // Pad `n` to a multiple of `step` so every MLP chunk uses the exact same aligned GEMM shape.
         let pad_n = n.div_ceil(step) * step;
@@ -89,10 +100,15 @@ impl Network {
             let orig = x_pad.clone().slice([0..b, start..end, 0..c]);
             let y = self.ops.norm(orig.clone(), &format!("{p}.norm2"), eps);
             let y = self.ops.linear_gelu(y, &format!("{p}.mlp.fc1"));
-            let y = self.ops.linear(y, &format!("{p}.mlp.fc2")) * ls2.clone();
-            let chunk = orig + y;
+            let chunk = self.ops.linear_residual(
+                y,
+                &format!("{p}.mlp.fc2"),
+                orig,
+                Some(&format!("{p}.ls2.gamma")),
+            );
             if let Some(out) = output.take() {
                 output = Some(out.slice_assign([0..b, start..end, 0..c], chunk));
+                self.ops.boundary();
             } else {
                 chunks.push(chunk);
             }
@@ -192,8 +208,8 @@ impl Network {
         )
     }
 
-    // Return four CPU-backed [stream, 384, 64, 64] pre-normalized spatial feature stages.
-    fn backbone(&self, streams: &[Packed], branch: &str) -> Vec<Packed> {
+    // Return four [stream, 384, 64, 64] pre-normalized spatial feature stages (on GPU or CPU).
+    fn backbone(&self, streams: &[Packed], branch: &str, keep_on_device: bool) -> StageStore {
         let _timer = self.ops.span("backbone");
         let _branch_timer = self.ops.span(&format!("backbone/{branch}"));
         let n = streams.len();
@@ -306,29 +322,78 @@ impl Network {
             );
             x = y.swap_dims(0, 1);
             // Pre-normalize with fusion.norm and reshape to [stream, 384, 64, 64] in batches
-            // before capturing to CPU so fusion uploads ready-to-convolve spatial maps.
-            let mut packed = Packed::empty(self.ops.dtype, n * 384 * 64 * 64);
-            for f in (0..n).step_by(capture_batch) {
-                let end = (f + capture_batch).min(n);
-                let b_cat = end - f;
-                let cat = Tensor::cat(
-                    [&frame, &light1, &global, &x]
-                        .iter()
-                        .map(|z| (*z).clone().slice([f..end, 7..1031, 0..384]))
-                        .collect(),
-                    2,
-                );
-                let spatial = self
-                    .ops
-                    .norm(cat, &format!("{F}.norm"), 1e-5)
-                    .reshape([b_cat, 32, 32, 384, 2, 2])
-                    .permute([0, 3, 1, 4, 2, 5])
-                    .reshape([b_cat, 384, 64, 64]);
-                packed.append(self.ops.capture(spatial));
+            // before capturing to CPU (or retaining on GPU) so fusion receives ready-to-convolve maps.
+            if keep_on_device {
+                let mut spatial_chunks = Vec::with_capacity(n.div_ceil(capture_batch));
+                for f in (0..n).step_by(capture_batch) {
+                    let end = (f + capture_batch).min(n);
+                    let b_cat = end - f;
+                    let cat = Tensor::cat(
+                        [&frame, &light1, &global, &x]
+                            .iter()
+                            .map(|z| (*z).clone().slice([f..end, 7..1031, 0..384]))
+                            .collect(),
+                        2,
+                    );
+                    let spatial = self
+                        .ops
+                        .norm(cat, &format!("{F}.norm"), 1e-5)
+                        .reshape([b_cat, 32, 32, 384, 2, 2])
+                        .permute([0, 3, 1, 4, 2, 5])
+                        .reshape([b_cat, 384, 64, 64]);
+                    spatial_chunks.push(spatial);
+                }
+                let stage_t = if spatial_chunks.len() == 1 {
+                    spatial_chunks.pop().unwrap()
+                } else {
+                    Tensor::cat(spatial_chunks, 0)
+                };
+                self.ops.boundary();
+                stages.push(EitherStage::Device(stage_t));
+            } else {
+                let mut packed = Packed::empty(self.ops.dtype, n * 384 * 64 * 64);
+                for f in (0..n).step_by(capture_batch) {
+                    let end = (f + capture_batch).min(n);
+                    let b_cat = end - f;
+                    let cat = Tensor::cat(
+                        [&frame, &light1, &global, &x]
+                            .iter()
+                            .map(|z| (*z).clone().slice([f..end, 7..1031, 0..384]))
+                            .collect(),
+                        2,
+                    );
+                    let spatial = self
+                        .ops
+                        .norm(cat, &format!("{F}.norm"), 1e-5)
+                        .reshape([b_cat, 32, 32, 384, 2, 2])
+                        .permute([0, 3, 1, 4, 2, 5])
+                        .reshape([b_cat, 384, 64, 64]);
+                    packed.append(self.ops.capture(spatial));
+                }
+                stages.push(EitherStage::Host(packed));
             }
-            stages.push(packed);
         }
-        stages
+        if keep_on_device {
+            StageStore::Device(
+                stages
+                    .into_iter()
+                    .map(|s| match s {
+                        EitherStage::Device(t) => t,
+                        EitherStage::Host(_) => unreachable!(),
+                    })
+                    .collect(),
+            )
+        } else {
+            StageStore::Host(
+                stages
+                    .into_iter()
+                    .map(|s| match s {
+                        EitherStage::Host(p) => p,
+                        EitherStage::Device(_) => unreachable!(),
+                    })
+                    .collect(),
+            )
+        }
     }
 
     fn residual(&self, x: Tensor<4>, p: &str) -> Tensor<4> {
@@ -359,29 +424,44 @@ impl Network {
         self.ops.resize(x, size, true)
     }
 
-    fn fusion_pair(&self, stages: &[Packed], s0: usize, s1: usize) -> Tensor<4> {
-        self.fusion_streams(stages, &[s0, s1])
-    }
-
-    fn fusion_streams(&self, stages: &[Packed], streams: &[usize]) -> Tensor<4> {
+    fn fusion_streams(&self, stages: &StageStore, streams: &[usize]) -> Tensor<4> {
         let _timer = self.ops.span("fusion");
         let batch = streams.len();
         let stride = 384 * 64 * 64;
+        let contiguous = streams.windows(2).all(|s| s[1] == s[0] + 1);
+        let indices = (!contiguous && matches!(stages, StageStore::Device(_))).then(|| {
+            self.ops
+                .indices(streams.iter().map(|&s| s as i64).collect())
+        });
         let mut features = Vec::with_capacity(4);
-        for (layer, data) in stages.iter().enumerate() {
-            let x = if streams.windows(2).all(|s| s[1] == s[0] + 1) {
-                let off = streams[0] * stride;
-                data.upload_range(
-                    off..off + batch * stride,
-                    [batch, 384, 64, 64],
-                    &self.ops.device,
-                )
-            } else {
-                let mut packed = Packed::empty(self.ops.dtype, batch * stride);
-                for &stream in streams {
-                    packed.extend_range(data, stream * stride..(stream + 1) * stride);
+        for layer in 0..4 {
+            let x = match stages {
+                StageStore::Host(host_stages) => {
+                    let data = &host_stages[layer];
+                    if contiguous {
+                        let off = streams[0] * stride;
+                        data.upload_range(
+                            off..off + batch * stride,
+                            [batch, 384, 64, 64],
+                            &self.ops.device,
+                        )
+                    } else {
+                        let mut packed = Packed::empty(self.ops.dtype, batch * stride);
+                        for &stream in streams {
+                            packed.extend_range(data, stream * stride..(stream + 1) * stride);
+                        }
+                        packed.into_tensor([batch, 384, 64, 64], &self.ops.device)
+                    }
                 }
-                packed.into_tensor([batch, 384, 64, 64], &self.ops.device)
+                StageStore::Device(dev_stages) => {
+                    let data = &dev_stages[layer];
+                    if contiguous {
+                        let s0 = streams[0];
+                        data.clone().slice([s0..s0 + batch, 0..384, 0..64, 0..64])
+                    } else {
+                        data.clone().select(0, indices.clone().unwrap())
+                    }
+                }
             };
             let x = self
                 .ops
@@ -524,27 +604,49 @@ impl Network {
         (x.permute([0, 2, 3, 1]), false)
     }
 
-    pub fn encode(&self, images: &[Packed], foreground: &[usize]) -> Vec<Packed> {
+    pub fn encode(&self, images: &[Packed], foreground: &[usize]) -> EncodedFeatures {
         let _timer = self.ops.span("encoder");
         let n_lights = images.len();
-        let stages = self.backbone(images, "canonical");
+        let elem_bytes = if self.ops.dtype == FloatDType::F32 { 4 } else { 2 };
+        let fg_feature_bytes = foreground.len() * n_lights * 256 * elem_bytes;
+        let can_resident = self.ops.device_resident
+            && n_lights <= 24
+            && fg_feature_bytes <= 512 * 1024 * 1024
+            && foreground.len() < 512 * 512
+            && !self.ops.reference_kernels;
+        let stages = self.backbone(images, "canonical", can_resident);
         crate::progress::message(format!(
             "  [canonical] running multi-scale fusion ({n_lights} lights)..."
         ));
-        // Keep canonical fusion outputs at 256x256 (32 MiB/light instead of 128 MiB/light) across
-        // the CPU backing boundary, and upsample to 512x512 inside `haar_inverse_add_pair`.
+        let f_batch = self.ops.fusion_batch.max(1);
         let c_stride = 256 * 256 * 256;
-        let mut canonical_256 = Packed::empty(self.ops.dtype, n_lights * c_stride);
-        for f in (0..n_lights).step_by(2) {
+        let mut canonical_gpu_chunks: Vec<Tensor<4>> = Vec::new();
+        let mut canonical_256 = if can_resident {
+            Packed::empty(self.ops.dtype, 0)
+        } else {
+            Packed::empty(self.ops.dtype, n_lights * c_stride)
+        };
+        for start in (0..n_lights).step_by(f_batch) {
             let _light_timer = self.ops.span("canonical/fusion_and_readback");
-            let s1 = (f + 1).min(n_lights - 1);
-            let pair = self.fusion_pair(&stages, f, s1);
-            if f + 1 < n_lights {
-                canonical_256.append(self.ops.capture(pair));
+            let end = (start + f_batch).min(n_lights);
+            let streams: Vec<usize> = (start..end).collect();
+            let fused = self.fusion_streams(&stages, &streams);
+            if can_resident {
+                self.ops.boundary();
+                canonical_gpu_chunks.push(fused);
             } else {
-                canonical_256.append(self.ops.capture(pair.slice([0..1, 0..256, 0..256, 0..256])));
+                canonical_256.append(self.ops.capture(fused));
             }
         }
+        let canonical_gpu = if can_resident {
+            Some(if canonical_gpu_chunks.len() == 1 {
+                canonical_gpu_chunks.pop().unwrap()
+            } else {
+                Tensor::cat(canonical_gpu_chunks, 0)
+            })
+        } else {
+            None
+        };
         drop(stages);
         let wavelet_timer = self.ops.span("wavelet/cpu_transform");
         let workers = std::thread::available_parallelism()
@@ -563,14 +665,11 @@ impl Network {
             }
         });
         drop(wavelet_timer);
-        let stages = self.backbone(&wavelets, "wavelet");
+        let stages = self.backbone(&wavelets, "wavelet", can_resident && n_lights <= 12);
         drop(wavelets);
         crate::progress::message(format!(
             "  [wavelet] running fusion, inverse Haar & Gaussian smoothing ({n_lights} lights)..."
         ));
-        let mut result = Vec::with_capacity(n_lights);
-        // This changes only the storage representation, after all spatial arithmetic.
-        // Indices are in raster order; decoder shuffles and context groups stay unchanged.
         let compact = self.ops.memory_optimizations && foreground.len() < 512 * 512;
         let indices = compact.then(|| {
             self.ops
@@ -584,52 +683,84 @@ impl Network {
                 FloatDType::F32,
             )
         });
-        for f in 0..n_lights {
-            let _light_timer = self.ops.span("wavelet/fusion_smooth_and_readback");
-            let (b01, b23) = if self.ops.wide_wavelet_fusion {
-                let all = self.fusion_streams(&stages, &[f * 4, f * 4 + 1, f * 4 + 2, f * 4 + 3]);
-                (
-                    all.clone().slice([0..2, 0..256, 0..256, 0..256]),
-                    all.slice([2..4, 0..256, 0..256, 0..256]),
-                )
+        let lights_per_fusion = if self.ops.fusion_batch >= 8 {
+            (self.ops.fusion_batch / 4).max(1)
+        } else {
+            1
+        };
+        let mut device_lights: Vec<Tensor<3>> = if can_resident {
+            Vec::with_capacity(n_lights)
+        } else {
+            Vec::new()
+        };
+        let mut result = if can_resident {
+            Vec::new()
+        } else {
+            Vec::with_capacity(n_lights)
+        };
+        for start_l in (0..n_lights).step_by(lights_per_fusion) {
+            let end_l = (start_l + lights_per_fusion).min(n_lights);
+            let group_lights = end_l - start_l;
+            let fused_group = if group_lights > 1 || self.ops.wide_wavelet_fusion {
+                let band_streams: Vec<usize> = (start_l * 4..end_l * 4).collect();
+                Some(self.fusion_streams(&stages, &band_streams))
             } else {
-                (
-                    self.fusion_pair(&stages, f * 4, f * 4 + 1),
-                    self.fusion_pair(&stages, f * 4 + 2, f * 4 + 3),
-                )
+                None
             };
-            let can_off = f * c_stride;
-            let canonical_small = canonical_256.upload_range(
-                can_off..can_off + c_stride,
-                [1, 256, 256, 256],
-                &self.ops.device,
-            );
-            let (nhwc, already_compact) =
-                self.smooth_nhwc_fast(b01, b23, canonical_small, gaussian_indices.clone());
-            // Pixel-major host layout makes sample gathering contiguous across channels.
-            if already_compact {
-                result.push(self.ops.capture(nhwc));
-            } else if let Some(indices) = &indices {
-                let _gather_timer = self.ops.span("foreground/gather_and_readback");
-                let dense = nhwc.reshape([512 * 512, 256]);
-                let mut packed = Packed::empty(self.ops.dtype, foreground.len() * 256);
-                let bytes = if self.ops.dtype == FloatDType::F32 {
-                    4
+            for (local_l, f) in (start_l..end_l).enumerate() {
+                let _light_timer = self.ops.span("wavelet/fusion_smooth_and_readback");
+                let (b01, b23) = if let Some(all) = &fused_group {
+                    let base = local_l * 4;
+                    (
+                        all.clone().slice([base..base + 2, 0..256, 0..256, 0..256]),
+                        all.clone().slice([base + 2..base + 4, 0..256, 0..256, 0..256]),
+                    )
                 } else {
-                    2
+                    (
+                        self.fusion_streams(&stages, &[f * 4, f * 4 + 1]),
+                        self.fusion_streams(&stages, &[f * 4 + 2, f * 4 + 3]),
+                    )
                 };
-                let chunk = 8 * 1024 * 1024 / (256 * bytes);
-                for start in (0..foreground.len()).step_by(chunk) {
-                    let end = (start + chunk).min(foreground.len());
-                    let selected = dense.clone().select(0, indices.clone().slice([start..end]));
-                    packed.append(self.ops.capture(selected));
+                let canonical_small = if let Some(can_all) = &canonical_gpu {
+                    can_all.clone().slice([f..f + 1, 0..256, 0..256, 0..256])
+                } else {
+                    let can_off = f * c_stride;
+                    canonical_256.upload_range(
+                        can_off..can_off + c_stride,
+                        [1, 256, 256, 256],
+                        &self.ops.device,
+                    )
+                };
+                let (nhwc, already_compact) =
+                    self.smooth_nhwc_fast(b01, b23, canonical_small, gaussian_indices.clone());
+                if can_resident && already_compact {
+                    device_lights.push(nhwc.reshape([foreground.len(), 1, 256]));
+                    self.ops.boundary();
+                } else if already_compact {
+                    result.push(self.ops.capture(nhwc));
+                } else if let Some(indices) = &indices {
+                    let _gather_timer = self.ops.span("foreground/gather_and_readback");
+                    let dense = nhwc.reshape([512 * 512, 256]);
+                    let mut packed = Packed::empty(self.ops.dtype, foreground.len() * 256);
+                    let chunk = 8 * 1024 * 1024 / (256 * elem_bytes);
+                    for start in (0..foreground.len()).step_by(chunk) {
+                        let end = (start + chunk).min(foreground.len());
+                        let selected = dense.clone().select(0, indices.clone().slice([start..end]));
+                        packed.append(self.ops.capture(selected));
+                    }
+                    result.push(packed);
+                } else {
+                    result.push(self.ops.capture(nhwc));
                 }
-                result.push(packed);
-            } else {
-                result.push(self.ops.capture(nhwc));
             }
         }
-        result
+        if can_resident && device_lights.len() == n_lights {
+            drop(stages);
+            drop(canonical_gpu);
+            EncodedFeatures::Device(Tensor::cat(device_lights, 1))
+        } else {
+            EncodedFeatures::Host(result)
+        }
     }
 
     fn mab(&self, x: Tensor<3>, y: Tensor<3>, p: &str, normal: bool, valid_m: usize) -> Tensor<3> {
@@ -664,28 +795,66 @@ impl Network {
             o.clone()
         };
         let z = self.ops.linear_gelu(z, &format!("{p}.fc_o1"));
-        o + self.ops.linear(z, &format!("{p}.fc_o2"))
+        self.ops.linear_residual(z, &format!("{p}.fc_o2"), o, None)
     }
 
+    #[allow(dead_code)]
     pub fn decode(&self, rgb: Tensor<3>, features: Tensor<3>, pixels: usize) -> Predictions {
+        self.decode_groups(rgb, features, 1, pixels)
+    }
+
+    pub fn decode_groups(
+        &self,
+        rgb: Tensor<3>,
+        features: Tensor<3>,
+        group_count: usize,
+        valid_pixels: usize,
+    ) -> Predictions {
         let _timer = self.ops.span("decoder");
-        let [uploaded_pixels, n_lights, _] = rgb.dims();
+        let [uploaded_rows, n_lights, _] = rgb.dims();
         // Pad pixel count up to a multiple of 64 (e.g. 2031/2032 -> 2048) so all pixel batches
-        // share one 64-aligned GEMM shape, while `regressor.comm.enc` masks `valid_m = pixels`.
-        let pad_pixels = pixels.div_ceil(64) * 64;
-        let (rgb, features) = if pad_pixels > uploaded_pixels {
-            let zr = Tensor::<3>::zeros(
-                [pad_pixels - uploaded_pixels, n_lights, 3],
-                self.ops.options(),
-            );
-            let zf = Tensor::<3>::zeros(
-                [pad_pixels - uploaded_pixels, n_lights, 256],
-                self.ops.options(),
-            );
-            (
-                Tensor::cat(vec![rgb, zr], 0),
-                Tensor::cat(vec![features, zf], 0),
-            )
+        // share one 64-aligned GEMM shape, while `regressor.comm.enc` masks `valid_m = valid_pixels`.
+        let pad_pixels = valid_pixels.div_ceil(64) * 64;
+        let expected_rows = group_count * pad_pixels;
+        let (rgb, features) = if expected_rows > uploaded_rows {
+            if group_count == 1 {
+                let zr = Tensor::<3>::zeros(
+                    [expected_rows - uploaded_rows, n_lights, 3],
+                    self.ops.options(),
+                );
+                let zf = Tensor::<3>::zeros(
+                    [expected_rows - uploaded_rows, n_lights, 256],
+                    self.ops.options(),
+                );
+                (
+                    Tensor::cat(vec![rgb, zr], 0),
+                    Tensor::cat(vec![features, zf], 0),
+                )
+            } else {
+                let zr = Tensor::<4>::zeros(
+                    [group_count, pad_pixels - valid_pixels, n_lights, 3],
+                    self.ops.options(),
+                );
+                let zf = Tensor::<4>::zeros(
+                    [group_count, pad_pixels - valid_pixels, n_lights, 256],
+                    self.ops.options(),
+                );
+                (
+                    Tensor::cat(
+                        vec![rgb.reshape([group_count, valid_pixels, n_lights, 3]), zr],
+                        1,
+                    )
+                    .reshape([expected_rows, n_lights, 3]),
+                    Tensor::cat(
+                        vec![
+                            features.reshape([group_count, valid_pixels, n_lights, 256]),
+                            zf,
+                        ],
+                        1,
+                    )
+                    .reshape([expected_rows, n_lights, 256]),
+                )
+            }
         } else {
             (rgb, features)
         };
@@ -716,7 +885,7 @@ impl Network {
         let seed = self
             .ops
             .w::<3>("glc_aggregation.aggregation.dec.0.S")
-            .expand([pad_pixels, 1, 384]);
+            .expand([expected_rows, 1, 384]);
         x = self
             .mab(
                 seed,
@@ -725,18 +894,18 @@ impl Network {
                 true,
                 n_lights,
             )
-            .reshape([1, pad_pixels, 384]);
+            .reshape([group_count, pad_pixels, 384]);
         for i in 0..2 {
             x = self.mab(
                 x.clone(),
                 x,
                 &format!("regressor.comm.enc.{i}.mab"),
                 false,
-                pixels,
+                valid_pixels,
             );
         }
-        if pad_pixels > pixels {
-            x = x.slice([0..1, 0..pixels, 0..384]);
+        if pad_pixels > valid_pixels {
+            x = x.slice([0..group_count, 0..valid_pixels, 0..384]);
         }
         let packed_hidden = if self.pbr && self.ops.packed_pbr_heads {
             Some(
@@ -782,7 +951,7 @@ impl Network {
             let y = if let Some(hidden) = &packed_hidden {
                 hidden
                     .clone()
-                    .slice([0..1, 0..pixels, head_index * 192..(head_index + 1) * 192])
+                    .slice([0..group_count, 0..valid_pixels, head_index * 192..(head_index + 1) * 192])
             } else {
                 self.ops
                     .linear_relu(x.clone(), &format!("{p}.regression.0"))
@@ -809,6 +978,11 @@ impl Network {
         };
         Predictions { tensor, maps }
     }
+}
+
+enum EitherStage {
+    Host(Packed),
+    Device(Tensor<4>),
 }
 
 // Haar signs follow PyWavelets db1: LL, high-Y/low-X, low-Y/high-X, HH.

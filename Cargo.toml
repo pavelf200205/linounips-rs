@@ -5,8 +5,8 @@ edition = "2024"
 license = "MIT AND Apache-2.0"
 
 [features]
-default = []
-cuda = ["burn/cuda"]
+default = ["cuda"]
+cuda = ["burn/cuda", "burn-cubecl/cuda", "dep:cubecl-cuda"]
 
 [dependencies]
 anyhow = "1"
@@ -16,6 +16,7 @@ burn-cubecl = { version = "=0.22.0", default-features = false, features = ["std"
 burn-fusion = { version = "=0.22.0", default-features = false, features = ["std"] }
 cubek = { version = "=0.3.0", default-features = false, features = ["attention"] }
 cubecl = { version = "=0.11.0", default-features = false, features = ["std", "vulkan", "persistence"] }
+cubecl-cuda = { version = "=0.11.0", features = ["cpp"], optional = true }
 cubecl-environment = { version = "=0.11.0", default-features = false, features = ["std", "persistence"] }
 log = "0.4"
 clap = { version = "4", features = ["derive"] }

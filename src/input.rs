@@ -4,6 +4,7 @@ use burn::tensor::FloatDType;
 use std::path::{Path, PathBuf};
 
 // Legacy NumPy RandomState MT19937: stable shuffles without altering pixel groups.
+#[derive(Clone)]
 pub struct Rng {
     state: [u32; 624],
     index: usize,

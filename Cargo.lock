@@ -3817,6 +3817,7 @@ dependencies = [
  "burn-fusion",
  "clap",
  "cubecl",
+ "cubecl-cuda",
  "cubecl-environment",
  "cubek",
  "half",

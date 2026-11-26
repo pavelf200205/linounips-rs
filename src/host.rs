@@ -191,6 +191,70 @@ impl Packed {
     }
 }
 
+/// Pack foreground pixels from planar `[n_lights][3, 512*512]` into compact `[N_fg, n_lights, 3]`
+/// in native dtype so the device-resident decoder can upload RGB once and index on GPU.
+pub fn gather_foreground_rgb(rgb_planar: &[Packed], ids: &[usize], dtype: FloatDType) -> Packed {
+    let n = rgb_planar.len();
+    let count = ids.len();
+    let plane = 512 * 512;
+    match dtype {
+        FloatDType::F16 => {
+            let planes: Vec<&[half::f16]> = rgb_planar
+                .iter()
+                .map(|p| match p {
+                    Packed::F16(v) => v.as_slice(),
+                    _ => unreachable!(),
+                })
+                .collect();
+            let mut out = Vec::with_capacity(count * n * 3);
+            for &pixel in ids {
+                for src in &planes {
+                    out.push(src[pixel]);
+                    out.push(src[plane + pixel]);
+                    out.push(src[2 * plane + pixel]);
+                }
+            }
+            Packed::F16(out)
+        }
+        FloatDType::BF16 => {
+            let planes: Vec<&[half::bf16]> = rgb_planar
+                .iter()
+                .map(|p| match p {
+                    Packed::BF16(v) => v.as_slice(),
+                    _ => unreachable!(),
+                })
+                .collect();
+            let mut out = Vec::with_capacity(count * n * 3);
+            for &pixel in ids {
+                for src in &planes {
+                    out.push(src[pixel]);
+                    out.push(src[plane + pixel]);
+                    out.push(src[2 * plane + pixel]);
+                }
+            }
+            Packed::BF16(out)
+        }
+        _ => {
+            let planes: Vec<&[f32]> = rgb_planar
+                .iter()
+                .map(|p| match p {
+                    Packed::F32(v) => v.as_slice(),
+                    _ => unreachable!(),
+                })
+                .collect();
+            let mut out = Vec::with_capacity(count * n * 3);
+            for &pixel in ids {
+                for src in &planes {
+                    out.push(src[pixel]);
+                    out.push(src[plane + pixel]);
+                    out.push(src[2 * plane + pixel]);
+                }
+            }
+            Packed::F32(out)
+        }
+    }
+}
+
 /// Gather both pixel-major RGB colors `[pixels, n, 3]` and features `[pixels, n, 256]`
 /// directly in native dtype with a single outer enum dispatch.
 pub fn gather_samples(

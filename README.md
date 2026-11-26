@@ -27,11 +27,18 @@ upgrade document supersedes their implementation/default descriptions.
 ## Dependencies and device support
 
 Burn 0.22.0, CubeCL 0.11.0 and the resolved CubeK 0.3.0 match unimsps-rs.
-WGPU/Vulkan is the default on Windows/Linux, including AMD and Intel devices.
-There are no custom CUDA-only kernels. Optional CUDA requires --features cuda.
---api metal, --api dx12 and --cpu are also exposed through Burn; actual operator
-and precision availability depends on the backend. Auto precision prefers BF16,
-then FP16, with FP32 on CPU or devices lacking either half type.
+Native **CUDA** is enabled by default on NVIDIA GPUs (with automatic NVRTC runtime
+probe fallback to WGPU/Vulkan when CUDA/NVRTC is unavailable). `--api vulkan`,
+`--api metal`, `--api dx12`, `--integrated` and `--cpu` remain supported.
+Auto precision prefers FP16, then BF16, with FP32 on CPU or devices lacking half
+types.
+
+Discrete GPUs automatically select higher-throughput defaults (`--encoder-batch 9`,
+`--mlp-chunk-tokens 40960`, `--conv-workspace-mib 64`, `--conv-layer-window 0`,
+`--wide-wavelet-fusion`, `--fusion-batch 9`, `--decoder-group-batch 8`,
+device-resident features/decoder, and multi-tile FlashAttention for long sequences).
+Use `--low-vram`, `--host-staging`, `--legacy-flash-tiles` or `--api vulkan` to
+toggle or compare individual optimizations.
 
 Cross-run shader/tuning persistence is enabled. `--no-kernel-cache` restores RAM
 storage; `--kernel-cache-dir` selects a root. Windows defaults to

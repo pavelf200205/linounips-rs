@@ -18,6 +18,15 @@ use cubecl::prelude::*;
 
 type Gpu = Fusion<CubeBackend>;
 
+#[inline]
+fn ensure_contig(t: burn_cubecl::tensor::CubeTensor) -> burn_cubecl::tensor::CubeTensor {
+    if t.is_contiguous() {
+        t
+    } else {
+        burn_cubecl::kernel::into_contiguous(t)
+    }
+}
+
 #[cube(launch)]
 fn position<F: Float>(x: &Tensor<F>, lut: &Tensor<f32>, out: &mut Tensor<F>) {
     let i = usize::cast_from(ABSOLUTE_POS_X + ABSOLUTE_POS_Y * CUBE_COUNT_X * CUBE_DIM_X);
@@ -404,6 +413,11 @@ impl Operation<FusionCubeRuntime> for GeometryOp {
         handles: &mut HandleContainer<CubeFusionHandle>,
     ) -> Result<(), ExecutionError> {
         let x = handles.get_float_tensor::<CubeBackend>(&self.desc.inputs[0]);
+        let x = if (3..=8).contains(&self.kind) {
+            ensure_contig(x)
+        } else {
+            x
+        };
         let client = x.client.clone();
         let [_, c, h, w] = x.meta.shape().dims::<4>();
         let reuse = self.kind == 9 && x.can_mut() && **x.meta.strides() == [c * h * w, h * w, w, 1];
@@ -471,8 +485,10 @@ impl Operation<FusionCubeRuntime> for GeometryOp {
                         );
                     }
                     3 => {
-                        let b23 = handles.get_float_tensor::<CubeBackend>(&self.desc.inputs[1]);
-                        let can = handles.get_float_tensor::<CubeBackend>(&self.desc.inputs[2]);
+                        let b23 =
+                            ensure_contig(handles.get_float_tensor::<CubeBackend>(&self.desc.inputs[1]));
+                        let can =
+                            ensure_contig(handles.get_float_tensor::<CubeBackend>(&self.desc.inputs[2]));
                         haar_inverse_add_pair::launch::<$ty>(
                             &client,
                             count,
