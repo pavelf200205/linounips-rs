@@ -114,7 +114,8 @@ impl Operation<FusionCubeRuntime> for FlashOp {
             softcap: None,
             is_causal: false,
         };
-        let strategies: &[BlackboxAcceleratedStrategy] = if self.long_kv {
+        let use_fast = self.long_kv && q.client.properties().hardware.max_shared_memory_size >= 65536;
+        let strategies: &[BlackboxAcceleratedStrategy] = if use_fast {
             &FAST_STRATEGIES
         } else {
             &BASE_STRATEGIES
@@ -123,7 +124,7 @@ impl Operation<FusionCubeRuntime> for FlashOp {
             None
         } else if let Some(&idx) = chosen_tile().lock().unwrap().get(&self.key) {
             let s = strategies[idx].clone();
-            if self.long_kv && idx < 4 {
+            if use_fast && idx < 4 {
                 FAST_TILE_HITS.fetch_add(1, Ordering::Relaxed);
             }
             Some(flash_attention(
@@ -150,7 +151,7 @@ impl Operation<FusionCubeRuntime> for FlashOp {
                 ) {
                     Ok(res) => {
                         chosen_tile().lock().unwrap().insert(self.key.clone(), idx);
-                        if self.long_kv && idx < 4 {
+                        if use_fast && idx < 4 {
                             FAST_TILE_HITS.fetch_add(1, Ordering::Relaxed);
                         }
                         winner = Some(Ok(res));
