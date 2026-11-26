@@ -204,7 +204,7 @@ pub fn forward(
     let factor = scale * (d as f64).sqrt();
     // CubeK 0.3 applies 1/sqrt(D), ignoring AttentionModuleOptions.scale.
     let q = if factor == 1.0 { q } else { q * factor };
-    let long_kv = fast_tiles && m >= 4096 && n >= 256;
+    let long_kv = fast_tiles && m >= 512 && n >= 256;
     let align = if long_kv { 128 } else { 64 };
     let pad = n.div_ceil(align) * align;
     let q = if pad > n {

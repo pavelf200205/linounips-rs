@@ -361,7 +361,7 @@ fn main() -> Result<()> {
         .unwrap_or(if discrete_gpu { 40960 } else { 0 });
     let conv_workspace_mib = cli
         .conv_workspace_mib
-        .unwrap_or(if discrete_gpu { 64 } else { 16 });
+        .unwrap_or(if discrete_gpu { 128 } else { 16 });
     let conv_layer_window = cli
         .conv_layer_window
         .unwrap_or(if discrete_gpu { 0 } else { 2 });
@@ -645,11 +645,18 @@ fn main() -> Result<()> {
                     );
                     drop(rgb);
                     let row_lookup = feature_rows.as_ref().expect("compact device rows");
-                    let mut all_rows: Vec<i64> = Vec::with_capacity(shuffled_ids.len() + groups * 64);
-                    let mut batch_meta: Vec<(usize, usize, usize, usize, usize)> =
+                    let mut all_rows: Vec<i64> = Vec::with_capacity(
+                        shuffled_ids.len() + (groups + decoder_group_batch) * 64,
+                    );
+                    let mut batch_meta: Vec<(usize, usize, usize, usize, usize, usize)> =
                         Vec::with_capacity(batches.len());
                     for &(g_start, g_end, count) in &batches {
                         let g_count = g_end - g_start;
+                        let g_pad = if decoder_group_batch > 1 && g_count < decoder_group_batch {
+                            decoder_group_batch
+                        } else {
+                            g_count
+                        };
                         let pad_pixels = count.div_ceil(64) * 64;
                         let idx_off = all_rows.len();
                         let px_off = group_slices[g_start].0;
@@ -659,22 +666,32 @@ fn main() -> Result<()> {
                             }
                             all_rows.resize(all_rows.len() + (pad_pixels - s_cnt), 0);
                         }
-                        batch_meta.push((idx_off, g_count, count, pad_pixels, px_off));
+                        if g_pad > g_count {
+                            all_rows.resize(all_rows.len() + (g_pad - g_count) * pad_pixels, 0);
+                        }
+                        batch_meta.push((idx_off, g_count, g_pad, count, pad_pixels, px_off));
                     }
                     let idx_tensor = net.ops.indices(all_rows);
                     let mut pred_chunks: Vec<Tensor<2>> = Vec::with_capacity(batches.len());
                     let mut pred_maps: Vec<(String, usize)> = Vec::new();
-                    for &(idx_off, g_count, count, pad_pixels, _) in &batch_meta {
+                    for &(idx_off, g_count, g_pad, count, pad_pixels, _) in &batch_meta {
                         let rows_slice =
-                            idx_tensor.clone().slice([idx_off..idx_off + g_count * pad_pixels]);
+                            idx_tensor.clone().slice([idx_off..idx_off + g_pad * pad_pixels]);
                         let colors = fg_rgb.clone().select(0, rows_slice.clone());
                         let f = fg_features.clone().select(0, rows_slice);
-                        let predictions = net.decode_groups(colors, f, g_count, count);
+                        let predictions = net.decode_groups(colors, f, g_pad, count);
                         let total_ch: usize = predictions.maps.iter().map(|(_, c)| *c).sum();
                         if pred_maps.is_empty() {
                             pred_maps = predictions.maps;
                         }
-                        pred_chunks.push(predictions.tensor.reshape([g_count * count, total_ch]));
+                        let valid_tensor = if g_pad > g_count {
+                            predictions
+                                .tensor
+                                .slice([0..g_count, 0..count, 0..total_ch])
+                        } else {
+                            predictions.tensor
+                        };
+                        pred_chunks.push(valid_tensor.reshape([g_count * count, total_ch]));
                         net.ops.boundary();
                     }
                     drop(fg_features);
@@ -690,7 +707,7 @@ fn main() -> Result<()> {
                     };
                     let _scatter = net.ops.span("decoder/output_scatter");
                     let mut row_cursor = 0usize;
-                    for &(_, g_count, count, _, px_off) in &batch_meta {
+                    for &(_, g_count, _, count, _, px_off) in &batch_meta {
                         let batch_pixels = g_count * count;
                         let set = &shuffled_ids[px_off..px_off + batch_pixels];
                         let mut ch_offset = 0;

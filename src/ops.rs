@@ -535,7 +535,7 @@ impl Ops {
             .then(|| self.span(&format!("conv/{p}/{:?}/s{stride}", x.dims())));
         if self.gemm_convolutions && !self.reference_kernels && crate::conv_gemm::supported(&x) {
             let [_, _, h, w] = x.dims();
-            return self.conv_gemm(x, p, stride, pad, h, w, false, false);
+            return self.conv_gemm(x, p, stride, pad, h, w, false, false, false, None);
         }
         let bias_key = format!("{p}.bias");
         let bias = self.has(&bias_key).then(|| self.w::<1>(&bias_key));
@@ -555,9 +555,48 @@ impl Ops {
             && crate::conv_gemm::supported(&x)
         {
             let [_, _, h, w] = x.dims();
-            return self.conv_gemm(x, p, stride, pad, h, w, false, true);
+            return self.conv_gemm(x, p, stride, pad, h, w, false, false, true, None);
         }
         self.leaky(self.conv(x, p, stride, pad))
+    }
+
+    pub fn conv_leaky_in_out(&self, x: Tensor<4>, p: &str, stride: usize, pad: usize) -> Tensor<4> {
+        if self.gemm_convolutions
+            && self.winograd_convolutions
+            && self.direct_convolutions
+            && self.fused_conv_activation
+            && !self.reference_kernels
+            && stride == 1
+            && pad == 1
+            && crate::conv_gemm::supported(&x)
+        {
+            let [_, _, h, w] = x.dims();
+            return self.conv_gemm(x, p, stride, pad, h, w, false, true, true, None);
+        }
+        self.conv_leaky(self.leaky(x), p, stride, pad)
+    }
+
+    pub fn conv_residual(
+        &self,
+        x: Tensor<4>,
+        p: &str,
+        stride: usize,
+        pad: usize,
+        residual: Tensor<4>,
+    ) -> Tensor<4> {
+        if self.gemm_convolutions
+            && self.winograd_convolutions
+            && self.direct_convolutions
+            && self.fused_conv_activation
+            && !self.reference_kernels
+            && stride == 1
+            && pad == 1
+            && crate::conv_gemm::supported(&x)
+        {
+            let [_, _, h, w] = x.dims();
+            return self.conv_gemm(x, p, stride, pad, h, w, false, false, false, Some(residual));
+        }
+        residual + self.conv(x, p, stride, pad)
     }
 
     fn submit_direct_workspace(&self, bytes: usize) {
@@ -593,7 +632,9 @@ impl Ops {
         h: usize,
         w: usize,
         upsample: bool,
+        in_leaky: bool,
         leaky: bool,
+        residual: Option<Tensor<4>>,
     ) -> Tensor<4> {
         let _timer = self.span("experimental/conv_gemm");
         *self
@@ -617,7 +658,7 @@ impl Ops {
                 let bytes = if self.dtype == FloatDType::F32 { 4 } else { 2 };
                 let weight_bytes = 16 * o * c * bytes;
                 if !self.winograd_weights.borrow().contains_key(p)
-                    && self.winograd_weight_bytes.get() + weight_bytes <= 64 * 1024 * 1024
+                    && self.winograd_weight_bytes.get() + weight_bytes <= 128 * 1024 * 1024
                 {
                     self.winograd_weights
                         .borrow_mut()
@@ -631,9 +672,15 @@ impl Ops {
                 let rows = 1usize << limit.ilog2();
                 let bias_key = format!("{p}.bias");
                 let bias = self.has(&bias_key).then(|| self.w::<1>(&bias_key));
-                if let Some(out) =
-                    crate::winograd::forward(x.clone(), transformed, bias, rows, leaky)
-                {
+                if let Some(out) = crate::winograd::forward(
+                    x.clone(),
+                    transformed,
+                    bias,
+                    rows,
+                    in_leaky,
+                    leaky,
+                    residual.clone(),
+                ) {
                     *self
                         .routes
                         .borrow_mut()
@@ -644,14 +691,16 @@ impl Ops {
                 }
             }
         }
+        let x = if in_leaky { self.leaky(x) } else { x };
         let reduction = c * kh * kw;
         let oh = (h + 2 * pad - kh) / stride + 1;
         let ow = (w + 2 * pad - kw) / stride + 1;
         let hw = oh * ow;
         let bytes = if self.dtype == FloatDType::F32 { 4 } else { 2 };
+        let total_rows = if self.direct_convolutions { b * hw } else { hw };
         let limit = (self.conv_workspace_mib * 1024 * 1024 / (reduction * bytes))
             .max(1)
-            .min(hw.next_power_of_two());
+            .min(total_rows.next_power_of_two());
         let rows = 1usize << limit.ilog2();
         if self.direct_convolutions {
             let bias_key = format!("{p}.bias");
@@ -674,7 +723,11 @@ impl Ops {
                     .entry("direct_conv_layers")
                     .or_default() += 1;
                 self.submit_direct_workspace(rows * (reduction + o) * bytes);
-                return out;
+                return if let Some(res) = residual {
+                    res + out
+                } else {
+                    out
+                };
             }
         }
         let weight = weight.reshape([1, o, reduction]);
@@ -734,7 +787,12 @@ impl Ops {
             self.boundary();
         }
         let out = output.reshape([b, o, oh, ow]);
-        if leaky { self.leaky(out) } else { out }
+        let out = if leaky { self.leaky(out) } else { out };
+        if let Some(res) = residual {
+            res + out
+        } else {
+            out
+        }
     }
 
     pub fn conv_upsampled(
@@ -746,7 +804,7 @@ impl Ops {
         pad: usize,
     ) -> Tensor<4> {
         if self.fused_resize_conv && !self.reference_kernels && crate::conv_gemm::supported(&x) {
-            return self.conv_gemm(x, p, stride, pad, size, size, true, false);
+            return self.conv_gemm(x, p, stride, pad, size, size, true, false, false, None);
         }
         self.conv(self.resize(x, size, true), p, stride, pad)
     }

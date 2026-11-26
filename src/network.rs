@@ -399,9 +399,8 @@ impl Network {
     fn residual(&self, x: Tensor<4>, p: &str) -> Tensor<4> {
         let y = self
             .ops
-            .conv_leaky(self.ops.leaky(x.clone()), &format!("{p}.conv1"), 1, 1);
-        let y = self.ops.conv(y, &format!("{p}.conv2"), 1, 1);
-        x + y
+            .conv_leaky_in_out(x.clone(), &format!("{p}.conv1"), 1, 1);
+        self.ops.conv_residual(y, &format!("{p}.conv2"), 1, 1, x)
     }
 
     fn refine(
@@ -904,9 +903,6 @@ impl Network {
                 valid_pixels,
             );
         }
-        if pad_pixels > valid_pixels {
-            x = x.slice([0..group_count, 0..valid_pixels, 0..384]);
-        }
         let packed_hidden = if self.pbr && self.ops.packed_pbr_heads {
             Some(
                 self.ops
@@ -922,6 +918,11 @@ impl Network {
                     self.ops.w("regressor.prediction_packed.output_weight"),
                     self.ops.w("regressor.prediction_packed.output_bias"),
                 ) {
+                    let tensor = if pad_pixels > valid_pixels {
+                        tensor.slice([0..group_count, 0..valid_pixels, 0..8])
+                    } else {
+                        tensor
+                    };
                     return Predictions {
                         tensor,
                         maps: vec![
@@ -951,7 +952,7 @@ impl Network {
             let y = if let Some(hidden) = &packed_hidden {
                 hidden
                     .clone()
-                    .slice([0..group_count, 0..valid_pixels, head_index * 192..(head_index + 1) * 192])
+                    .slice([0..group_count, 0..pad_pixels, head_index * 192..(head_index + 1) * 192])
             } else {
                 self.ops
                     .linear_relu(x.clone(), &format!("{p}.regression.0"))
@@ -963,6 +964,10 @@ impl Network {
             if head == "normal" {
                 let norm = y.clone().square().sum_dim(2).sqrt().clamp_min(1e-12);
                 y = y / norm;
+            }
+            if pad_pixels > valid_pixels {
+                let ch = y.dims()[2];
+                y = y.slice([0..group_count, 0..valid_pixels, 0..ch]);
             }
             out.push((name.into(), y));
         }

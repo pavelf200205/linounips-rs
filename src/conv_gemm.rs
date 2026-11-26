@@ -27,7 +27,6 @@ fn store_chunk<F: Float>(
     out: &mut Tensor<F>,
     start: usize,
     count: usize,
-    batch: usize,
     #[comptime] has_bias: bool,
     #[comptime] leaky: bool,
 ) {
@@ -35,8 +34,8 @@ fn store_chunk<F: Float>(
     let channels = product.shape(1);
     if i < channels * count {
         let ch = i / count;
-        let pixel = i % count;
-        let mut value = product[ch * product.stride(1) + pixel];
+        let col = i % count;
+        let mut value = product[ch * product.stride(1) + col];
         if has_bias {
             value += bias[ch];
         }
@@ -46,7 +45,10 @@ fn store_chunk<F: Float>(
             }
         }
         let hw = out.shape(2) * out.shape(3);
-        out[(batch * channels + ch) * hw + start + pixel] = value;
+        let tile = start + col;
+        let batch = tile / hw;
+        let pixel = tile % hw;
+        out[(batch * channels + ch) * hw + pixel] = value;
     }
 }
 
@@ -121,73 +123,71 @@ impl Operation<FusionCubeRuntime> for DirectOp {
         };
         let pack_grid = grid(c * kh * kw * self.rows)?;
         let dim = CubeDim::new_1d(256);
-        for bi in 0..b {
-            for start in (0..hw).step_by(self.rows) {
-                let count = self.rows.min(hw - start);
-                macro_rules! pack_launch {
-                    ($ty:ty) => {
-                        pack::launch::<$ty>(
-                            &client,
-                            pack_grid.clone(),
-                            dim,
-                            x.clone().into_tensor_arg(),
-                            packed.clone().into_tensor_arg(),
-                            bi * hw + start,
-                            self.height,
-                            self.width,
-                            kh,
-                            self.stride,
-                            self.pad,
-                            oh,
-                            ow,
-                            self.upsample,
-                        )
-                    };
-                }
-                match x.dtype {
-                    DType::F16 => pack_launch!(half::f16),
-                    DType::BF16 => pack_launch!(half::bf16),
-                    DType::F32 => pack_launch!(f32),
-                    _ => {
-                        return Err(ExecutionError::generic(
-                            "Unsupported direct convolution dtype",
-                        ));
-                    }
+        let total = b * hw;
+        for start in (0..total).step_by(self.rows) {
+            let count = self.rows.min(total - start);
+            macro_rules! pack_launch {
+                ($ty:ty) => {
+                    pack::launch::<$ty>(
+                        &client,
+                        pack_grid.clone(),
+                        dim,
+                        x.clone().into_tensor_arg(),
+                        packed.clone().into_tensor_arg(),
+                        start,
+                        self.height,
+                        self.width,
+                        kh,
+                        self.stride,
+                        self.pad,
+                        oh,
+                        ow,
+                        self.upsample,
+                    )
                 };
-                matmul(
-                    w.clone(),
-                    packed.clone(),
-                    Some(product.clone()),
-                    MatmulStrategy::default(),
-                    x.dtype,
-                )
-                .map_err(|e| ExecutionError::generic(format!("Direct convolution GEMM: {e:?}")))?;
-                let store_grid = grid(o * count)?;
-                macro_rules! store_launch {
-                    ($ty:ty) => {
-                        store_chunk::launch::<$ty>(
-                            &client,
-                            store_grid,
-                            dim,
-                            product.clone().into_tensor_arg(),
-                            bias.clone().into_tensor_arg(),
-                            output.clone().into_tensor_arg(),
-                            start,
-                            count,
-                            bi,
-                            self.has_bias,
-                            self.leaky,
-                        )
-                    };
-                }
-                match x.dtype {
-                    DType::F16 => store_launch!(half::f16),
-                    DType::BF16 => store_launch!(half::bf16),
-                    DType::F32 => store_launch!(f32),
-                    _ => unreachable!(),
-                };
-                DIRECT_CHUNKS.fetch_add(1, Ordering::Relaxed);
             }
+            match x.dtype {
+                DType::F16 => pack_launch!(half::f16),
+                DType::BF16 => pack_launch!(half::bf16),
+                DType::F32 => pack_launch!(f32),
+                _ => {
+                    return Err(ExecutionError::generic(
+                        "Unsupported direct convolution dtype",
+                    ));
+                }
+            };
+            matmul(
+                w.clone(),
+                packed.clone(),
+                Some(product.clone()),
+                MatmulStrategy::default(),
+                x.dtype,
+            )
+            .map_err(|e| ExecutionError::generic(format!("Direct convolution GEMM: {e:?}")))?;
+            let store_grid = grid(o * count)?;
+            macro_rules! store_launch {
+                ($ty:ty) => {
+                    store_chunk::launch::<$ty>(
+                        &client,
+                        store_grid,
+                        dim,
+                        product.clone().into_tensor_arg(),
+                        bias.clone().into_tensor_arg(),
+                        output.clone().into_tensor_arg(),
+                        start,
+                        count,
+                        self.has_bias,
+                        self.leaky,
+                    )
+                };
+            }
+            match x.dtype {
+                DType::F16 => store_launch!(half::f16),
+                DType::BF16 => store_launch!(half::bf16),
+                DType::F32 => store_launch!(f32),
+                _ => unreachable!(),
+            };
+            DIRECT_CHUNKS.fetch_add(1, Ordering::Relaxed);
         }
         DIRECT_LAYERS.fetch_add(1, Ordering::Relaxed);
         handles.register_float_tensor::<CubeBackend>(&self.desc.outputs[0].id, output);

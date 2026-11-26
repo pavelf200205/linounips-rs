@@ -59,8 +59,26 @@ fn transform_weights<F: Float>(x: &Tensor<F>, out: &mut Tensor<F>) {
     }
 }
 
+#[inline]
+fn get_contig(
+    handles: &mut HandleContainer<CubeFusionHandle>,
+    ir: &TensorIr,
+) -> burn_cubecl::tensor::CubeTensor {
+    let t = handles.get_float_tensor::<CubeBackend>(ir);
+    if t.is_contiguous() {
+        t
+    } else {
+        burn_cubecl::kernel::into_contiguous(t)
+    }
+}
+
 #[cube(launch)]
-fn transform_input<F: Float>(x: &Tensor<F>, out: &mut Tensor<F>, start: usize) {
+fn transform_input<F: Float>(
+    x: &Tensor<F>,
+    out: &mut Tensor<F>,
+    start: usize,
+    #[comptime] in_leaky: bool,
+) {
     let i = usize::cast_from(ABSOLUTE_POS_X + ABSOLUTE_POS_Y * CUBE_COUNT_X * CUBE_DIM_X);
     let channels = x.shape(1);
     let rows = out.shape(2);
@@ -75,41 +93,45 @@ fn transform_input<F: Float>(x: &Tensor<F>, out: &mut Tensor<F>, start: usize) {
         let batch = tile / (th * tw);
         let ty = (tile / tw) % th;
         let tx = tile % tw;
+        let valid_b = batch < x.shape(0);
+        let s2 = x.stride(2);
+        let s3 = x.stride(3);
+        let base = batch * x.stride(0) + ch * x.stride(1);
         let mut d = Array::<f32>::new(16usize);
-        let mut t = Array::<f32>::new(16usize);
+        #[unroll]
         for j in 0..16usize {
-            d[j] = 0.0_f32;
+            let mut val = 0.0_f32;
             let yy = ty * 2usize + j / 4usize;
             let xx = tx * 2usize + j % 4usize;
-            if batch < x.shape(0)
-                && yy >= 1usize
-                && yy < h + 1usize
-                && xx >= 1usize
-                && xx < w + 1usize
-            {
-                d[j] = f32::cast_from(
-                    x[batch * x.stride(0)
-                        + ch * x.stride(1)
-                        + (yy - 1usize) * x.stride(2)
-                        + (xx - 1usize) * x.stride(3)],
-                );
+            if valid_b && yy >= 1usize && yy < h + 1usize && xx >= 1usize && xx < w + 1usize {
+                let mut native = x[base + (yy - 1usize) * s2 + (xx - 1usize) * s3];
+                if in_leaky && native < F::new(0.0_f32) {
+                    native *= F::new(0.01_f32);
+                }
+                val = f32::cast_from(native);
             }
+            d[j] = val;
         }
+        let mut t = Array::<f32>::new(16usize);
+        #[unroll]
         for j in 0..4usize {
             t[j] = d[j] - d[8usize + j];
             t[4usize + j] = d[4usize + j] + d[8usize + j];
             t[8usize + j] = d[8usize + j] - d[4usize + j];
             t[12usize + j] = d[4usize + j] - d[12usize + j];
         }
+        let out_base = ch * rows + column;
+        let out_step = channels * rows;
+        #[unroll]
         for r in 0..4usize {
             let a = t[r * 4usize];
             let b = t[r * 4usize + 1usize];
             let c = t[r * 4usize + 2usize];
             let dd = t[r * 4usize + 3usize];
-            out[((r * 4usize) * channels + ch) * rows + column] = F::cast_from(a - c);
-            out[((r * 4usize + 1usize) * channels + ch) * rows + column] = F::cast_from(b + c);
-            out[((r * 4usize + 2usize) * channels + ch) * rows + column] = F::cast_from(c - b);
-            out[((r * 4usize + 3usize) * channels + ch) * rows + column] = F::cast_from(b - dd);
+            out[(r * 4usize) * out_step + out_base] = F::cast_from(a - c);
+            out[(r * 4usize + 1usize) * out_step + out_base] = F::cast_from(b + c);
+            out[(r * 4usize + 2usize) * out_step + out_base] = F::cast_from(c - b);
+            out[(r * 4usize + 3usize) * out_step + out_base] = F::cast_from(b - dd);
         }
     }
 }
@@ -118,11 +140,13 @@ fn transform_input<F: Float>(x: &Tensor<F>, out: &mut Tensor<F>, start: usize) {
 fn inverse_output<F: Float>(
     x: &Tensor<F>,
     bias: &Tensor<F>,
+    residual: &Tensor<F>,
     out: &mut Tensor<F>,
     start: usize,
     count: usize,
     #[comptime] has_bias: bool,
     #[comptime] leaky: bool,
+    #[comptime] has_residual: bool,
 ) {
     let i = usize::cast_from(ABSOLUTE_POS_X + ABSOLUTE_POS_Y * CUBE_COUNT_X * CUBE_DIM_X);
     let channels = out.shape(1);
@@ -137,20 +161,31 @@ fn inverse_output<F: Float>(
         let batch = tile / (th * tw);
         let ty = (tile / tw) % th;
         let tx = tile % tw;
+        let s0 = x.stride(0);
+        let x_base = ch * x.stride(1) + column;
         let mut t = Array::<f32>::new(8usize);
+        #[unroll]
         for j in 0..4usize {
-            let a = f32::cast_from(x[j * x.stride(0) + ch * x.stride(1) + column]);
-            let b = f32::cast_from(x[(4usize + j) * x.stride(0) + ch * x.stride(1) + column]);
-            let c = f32::cast_from(x[(8usize + j) * x.stride(0) + ch * x.stride(1) + column]);
-            let d = f32::cast_from(x[(12usize + j) * x.stride(0) + ch * x.stride(1) + column]);
+            let a = f32::cast_from(x[j * s0 + x_base]);
+            let b = f32::cast_from(x[(4usize + j) * s0 + x_base]);
+            let c = f32::cast_from(x[(8usize + j) * s0 + x_base]);
+            let d = f32::cast_from(x[(12usize + j) * s0 + x_base]);
             t[j] = a + b + c;
             t[4usize + j] = b - c - d;
         }
+        let b_bias = if has_bias { bias[ch] } else { F::new(0.0_f32) };
+        let valid_b = batch < out.shape(0);
+        let out_ch_base = (batch * channels + ch) * h;
+        let res_ch_base = batch * residual.stride(0) + ch * residual.stride(1);
+        let rs2 = residual.stride(2);
+        let rs3 = residual.stride(3);
+        #[unroll]
         for r in 0..2usize {
+            #[unroll]
             for cc in 0..2usize {
                 let yy = ty * 2usize + r;
                 let xx = tx * 2usize + cc;
-                if batch < out.shape(0) && yy < h && xx < w {
+                if valid_b && yy < h && xx < w {
                     let value = if cc == 0usize {
                         t[r * 4usize] + t[r * 4usize + 1usize] + t[r * 4usize + 2usize]
                     } else {
@@ -158,14 +193,17 @@ fn inverse_output<F: Float>(
                     };
                     let mut native = F::cast_from(value);
                     if has_bias {
-                        native += bias[ch];
+                        native += b_bias;
                     }
                     if leaky {
                         if native < F::new(0.0_f32) {
                             native *= F::new(0.01_f32);
                         }
                     }
-                    out[((batch * channels + ch) * h + yy) * w + xx] = native;
+                    if has_residual {
+                        native += residual[res_ch_base + yy * rs2 + xx * rs3];
+                    }
+                    out[(out_ch_base + yy) * w + xx] = native;
                 }
             }
         }
@@ -237,19 +275,29 @@ struct ConvOp {
     desc: CustomOpIr,
     rows: usize,
     has_bias: bool,
+    in_leaky: bool,
     leaky: bool,
+    has_residual: bool,
 }
 impl Operation<FusionCubeRuntime> for ConvOp {
     fn execute(
         &self,
         handles: &mut HandleContainer<CubeFusionHandle>,
     ) -> Result<(), ExecutionError> {
-        let x = handles.get_float_tensor::<CubeBackend>(&self.desc.inputs[0]);
-        let w = handles.get_float_tensor::<CubeBackend>(&self.desc.inputs[1]);
+        let x = get_contig(handles, &self.desc.inputs[0]);
+        let w = get_contig(handles, &self.desc.inputs[1]);
+        let mut next_input = 2usize;
         let bias = if self.has_bias {
-            handles.get_float_tensor::<CubeBackend>(&self.desc.inputs[2])
+            let t = get_contig(handles, &self.desc.inputs[next_input]);
+            next_input += 1;
+            t
         } else {
             w.clone()
+        };
+        let residual = if self.has_residual {
+            get_contig(handles, &self.desc.inputs[next_input])
+        } else {
+            x.clone()
         };
         let [b, c, h, ww] = x.meta.shape().dims::<4>();
         let o = w.meta.shape().dims::<3>()[1];
@@ -291,6 +339,7 @@ impl Operation<FusionCubeRuntime> for ConvOp {
                         x.clone().into_tensor_arg(),
                         packed.clone().into_tensor_arg(),
                         start,
+                        self.in_leaky,
                     )
                 };
             }
@@ -321,11 +370,13 @@ impl Operation<FusionCubeRuntime> for ConvOp {
                         dim,
                         product.clone().into_tensor_arg(),
                         bias.clone().into_tensor_arg(),
+                        residual.clone().into_tensor_arg(),
                         output.clone().into_tensor_arg(),
                         start,
                         count,
                         self.has_bias,
                         self.leaky,
+                        self.has_residual,
                     )
                 };
             }
@@ -368,7 +419,9 @@ pub fn forward(
     weights: BurnTensor<3>,
     bias: Option<BurnTensor<1>>,
     rows: usize,
+    in_leaky: bool,
     leaky: bool,
+    residual: Option<BurnTensor<4>>,
 ) -> Option<BurnTensor<4>> {
     let [b, _, h, w] = x.dims();
     let o = weights.dims()[1];
@@ -376,19 +429,29 @@ pub fn forward(
     let weights = weights.inner().try_into_primitive::<Gpu>().ok()?;
     let client = x.client.clone();
     let has_bias = bias.is_some();
+    let has_residual = residual.is_some();
     let mut inputs = vec![x.into_ir(), weights.into_ir()];
     if let Some(bias) = bias {
         inputs.push(bias.inner().try_into_primitive::<Gpu>().ok()?.into_ir());
+    }
+    if let Some(res) = residual {
+        inputs.push(res.inner().try_into_primitive::<Gpu>().ok()?.into_ir());
     }
     let out = TensorIr::uninit(
         client.create_empty_handle(),
         Shape::new([b, o, h, w]),
         inputs[0].dtype,
     );
-    let scalars = [rows, has_bias as usize, leaky as usize]
-        .map(|n| ScalarIr::UInt(n as u64))
-        .to_vec();
-    let desc = CustomOpIr::with_scalars("lino_winograd_conv_v1", &inputs, &[out], scalars);
+    let scalars = [
+        rows,
+        has_bias as usize,
+        in_leaky as usize,
+        leaky as usize,
+        has_residual as usize,
+    ]
+    .map(|n| ScalarIr::UInt(n as u64))
+    .to_vec();
+    let desc = CustomOpIr::with_scalars("lino_winograd_conv_v2", &inputs, &[out], scalars);
     let [out] = client
         .register(
             StreamId::current(),
@@ -397,7 +460,9 @@ pub fn forward(
                 desc,
                 rows,
                 has_bias,
+                in_leaky,
                 leaky,
+                has_residual,
             },
         )
         .outputs();
