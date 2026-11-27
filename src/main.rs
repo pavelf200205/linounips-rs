@@ -158,6 +158,12 @@ struct Cli {
     /// Unused allocator reservation cleanup threshold; 0 retains cached allocations.
     #[arg(long, global = true, default_value_t = 256)]
     pool_cache_mib: usize,
+    /// Compact background tokens in global_blocks.{0..3}: off (exact), asymmetric (compact Q/MLP, exact KV), or symmetric (compact QKV/MLP).
+    #[arg(long, global = true, default_value = "asymmetric", value_parser = ["off", "asymmetric", "symmetric"])]
+    global_bg_mode: String,
+    /// DINO-patch dilation halo around foreground for --global-bg-mode (1 patch = 16 px).
+    #[arg(long, global = true, default_value_t = 1)]
+    global_bg_halo: usize,
     /// Print detailed block timings and write profile.json (wall-clock timings, not device timestamps).
     #[arg(long, short = 'v', global = true)]
     verbose: bool,
@@ -460,6 +466,12 @@ fn main() -> Result<()> {
     ops.attention_query_chunk = cli.attention_query_chunk;
     ops.mlp_chunk_tokens = mlp_chunk_tokens;
     ops.pool_cache_mib = cli.pool_cache_mib;
+    ops.global_bg_mode = match cli.global_bg_mode.as_str() {
+        "asymmetric" => 1,
+        "symmetric" => 2,
+        _ => 0,
+    };
+    ops.global_bg_halo = cli.global_bg_halo;
     let net = network::Network {
         ops,
         pbr,

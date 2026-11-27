@@ -31,24 +31,8 @@ enum StageStore {
 }
 
 impl Network {
-    fn block(
-        &self,
-        x: Tensor<3>,
-        p: &str,
-        pos: Option<(&str, &[[usize; 2]])>,
-        eps: f64,
-    ) -> Tensor<3> {
+    fn block_mlp(&self, x: Tensor<3>, p: &str, eps: f64) -> Tensor<3> {
         let [b, n, c] = x.dims();
-        let z = self.ops.norm(x.clone(), &format!("{p}.norm1"), eps);
-        let qkv = self.ops.linear(z, &format!("{p}.attn.qkv"));
-        let (q, k, v) = self.ops.qkv_split_norm_rope(qkv, p, pos);
-        let attn = self.ops.attention(q, k, v, 1.0 / 8.0);
-        let x = self.ops.linear_residual(
-            attn,
-            &format!("{p}.attn.proj"),
-            x,
-            Some(&format!("{p}.ls1.gamma")),
-        );
         let step = ((self.ops.inflight_mib * 1024 * 1024 / (b.max(1) * c * 16)) / 512 * 512)
             .clamp(512, 4096);
         let step = if self.ops.mlp_chunk_tokens > 0 {
@@ -103,6 +87,78 @@ impl Network {
         } else {
             out
         }
+    }
+
+    fn block(
+        &self,
+        x: Tensor<3>,
+        p: &str,
+        pos: Option<(&str, &[[usize; 2]])>,
+        eps: f64,
+    ) -> Tensor<3> {
+        let z = self.ops.norm(x.clone(), &format!("{p}.norm1"), eps);
+        let qkv = self.ops.linear(z, &format!("{p}.attn.qkv"));
+        let (q, k, v) = self.ops.qkv_split_norm_rope(qkv, p, pos);
+        let attn = self.ops.attention(q, k, v, 1.0 / 8.0);
+        let x = self.ops.linear_residual(
+            attn,
+            &format!("{p}.attn.proj"),
+            x,
+            Some(&format!("{p}.ls1.gamma")),
+        );
+        self.block_mlp(x, p, eps)
+    }
+
+    /// Global attention block with asymmetric Q/MLP compaction (exact full KV) or symmetric QKV/MLP compaction.
+    fn block_global_compact(
+        &self,
+        x: Tensor<3>,
+        p: &str,
+        pos_key: &str,
+        frame_pos: &[[usize; 2]],
+        plan: &GlobalBgPlan,
+        symmetric: bool,
+    ) -> Tensor<3> {
+        let [n, _, c] = x.dims();
+        let bucket = plan.bucket;
+        if symmetric {
+            let x_c = x
+                .select(1, plan.keep_idx.clone())
+                .reshape([1, n * bucket, c]);
+            let compact_pos = plan.one_pos.repeat(n);
+            let out_c = self
+                .block(
+                    x_c,
+                    p,
+                    Some((&format!("{pos_key}/sym/{bucket}"), &compact_pos)),
+                    1e-5,
+                )
+                .reshape([n, bucket, c]);
+            return out_c.select(1, plan.restore_idx.clone());
+        }
+        // Asymmetric mode: full exact K/V over all n*1031 tokens; compact Q, attn.proj, and MLP to n*bucket.
+        let x_flat = x.clone().reshape([1, n * 1031, c]);
+        let z = self.ops.norm(x_flat, &format!("{p}.norm1"), 1e-5);
+        let qkv = self.ops.linear(z, &format!("{p}.attn.qkv"));
+        let (q_all, k_all, v_all) =
+            self.ops
+                .qkv_split_norm_rope(qkv, p, Some((pos_key, frame_pos)));
+        let q_c = q_all
+            .reshape([6, n, 1031, 64])
+            .select(2, plan.keep_idx.clone())
+            .reshape([1, 6, n * bucket, 64]);
+        let attn = self.ops.attention(q_c, k_all, v_all, 1.0 / 8.0);
+        let x_c = x
+            .select(1, plan.keep_idx.clone())
+            .reshape([1, n * bucket, c]);
+        let x_c = self.ops.linear_residual(
+            attn,
+            &format!("{p}.attn.proj"),
+            x_c,
+            Some(&format!("{p}.ls1.gamma")),
+        );
+        let out_c = self.block_mlp(x_c, p, 1e-5).reshape([n, bucket, c]);
+        out_c.select(1, plan.restore_idx.clone())
     }
 
     fn blocks_batched(
@@ -193,7 +249,13 @@ impl Network {
     }
 
     // Return four [stream, 384, 64, 64] pre-normalized spatial feature stages (on GPU or CPU).
-    fn backbone(&self, streams: &[Packed], branch: &str, keep_on_device: bool) -> StageStore {
+    fn backbone(
+        &self,
+        streams: &[Packed],
+        branch: &str,
+        keep_on_device: bool,
+        global_bg: Option<&GlobalBgPlan>,
+    ) -> StageStore {
         let _timer = self.ops.span("backbone");
         let _branch_timer = self.ops.span(&format!("backbone/{branch}"));
         let n = streams.len();
@@ -288,14 +350,24 @@ impl Network {
                 light_batch,
             );
             let light1 = y.swap_dims(0, 1);
-            let global = self
-                .block(
+            let global = if let Some(plan) = global_bg {
+                self.block_global_compact(
+                    light1.clone(),
+                    &format!("{A}.global_blocks.{i}"),
+                    &format!("global/{n}"),
+                    &frame_pos,
+                    plan,
+                    self.ops.global_bg_mode == 2,
+                )
+            } else {
+                self.block(
                     light1.clone().reshape([1, n * 1031, 384]),
                     &format!("{A}.global_blocks.{i}"),
                     Some((&format!("global/{n}"), &frame_pos)),
                     1e-5,
                 )
-                .reshape([n, 1031, 384]);
+                .reshape([n, 1031, 384])
+            };
             let y = global.clone().swap_dims(0, 1);
             let y = self.blocks_batched(
                 y,
@@ -611,7 +683,16 @@ impl Network {
         } else {
             (std::collections::HashMap::new(), None)
         };
-        let stages = self.backbone(images, "canonical", can_resident);
+        let global_bg = if self.ops.global_bg_mode != 0
+            && !self.ops.reference_kernels
+            && !foreground.is_empty()
+            && foreground.len() < 512 * 512
+        {
+            build_global_bg_plan(foreground, self.ops.global_bg_halo, &self.ops)
+        } else {
+            None
+        };
+        let stages = self.backbone(images, "canonical", can_resident, global_bg.as_ref());
         self.ops.set_sparse_tiles(sparse_map, sparse_output_pixels);
         crate::progress::message(format!(
             "  [canonical] running multi-scale fusion ({n_lights} lights)..."
@@ -663,7 +744,12 @@ impl Network {
             }
         });
         drop(wavelet_timer);
-        let stages = self.backbone(&wavelets, "wavelet", can_resident && n_lights <= 12);
+        let stages = self.backbone(
+            &wavelets,
+            "wavelet",
+            can_resident && n_lights <= 12,
+            global_bg.as_ref(),
+        );
         drop(wavelets);
         crate::progress::message(format!(
             "  [wavelet] running fusion, inverse Haar & Gaussian smoothing ({n_lights} lights)..."
@@ -1011,6 +1097,126 @@ impl Network {
 enum EitherStage {
     Host(Packed),
     Device(Tensor<4>),
+}
+
+struct GlobalBgPlan {
+    bucket: usize,
+    keep_idx: Tensor<1, burn::tensor::Int>,
+    restore_idx: Tensor<1, burn::tensor::Int>,
+    one_pos: Vec<[usize; 2]>,
+}
+
+/// Build a per-stream token compaction plan for `global_blocks.{0..3}`:
+/// keeps the 7 prefix tokens, all foreground DINO patches dilated by `halo`, plus
+/// spatially-strided background representative patches up to a 128-aligned `bucket <= 768`.
+/// Every un-queried background patch restores from its nearest 2D spatial background representative.
+fn build_global_bg_plan(foreground: &[usize], halo: usize, ops: &Ops) -> Option<GlobalBgPlan> {
+    let grid = 32usize;
+    let r = halo as isize;
+    let mut base = vec![false; grid * grid];
+    for &px in foreground {
+        let py = (px / 512) >> 4;
+        let pxx = (px % 512) >> 4;
+        base[py * grid + pxx] = true;
+    }
+    let mut keep_patch = vec![false; grid * grid];
+    for y in 0..grid {
+        for x in 0..grid {
+            let mut hit = false;
+            let y0 = (y as isize - r).max(0) as usize;
+            let y1 = (y as isize + r).min((grid - 1) as isize) as usize;
+            let x0 = (x as isize - r).max(0) as usize;
+            let x1 = (x as isize + r).min((grid - 1) as isize) as usize;
+            for yy in y0..=y1 {
+                for xx in x0..=x1 {
+                    if base[yy * grid + xx] {
+                        hit = true;
+                        break;
+                    }
+                }
+                if hit {
+                    break;
+                }
+            }
+            keep_patch[y * grid + x] = hit;
+        }
+    }
+    let fg_count = keep_patch.iter().filter(|&&v| v).count();
+    let min_bg_reps = 16usize.min(grid * grid - fg_count);
+    let needed = 7 + fg_count + min_bg_reps;
+    let bucket = needed.div_ceil(128) * 128;
+    if bucket > 768 {
+        return None;
+    }
+    let mut keep_tokens: Vec<usize> = Vec::with_capacity(bucket);
+    for t in 0..7 {
+        keep_tokens.push(t);
+    }
+    let mut bg_candidates: Vec<usize> = Vec::new();
+    for p in 0..(grid * grid) {
+        if keep_patch[p] {
+            keep_tokens.push(7 + p);
+        } else {
+            bg_candidates.push(p);
+        }
+    }
+    let bg_slots = bucket - keep_tokens.len();
+    let mut bg_rep_patches: Vec<(usize, usize)> = Vec::with_capacity(bg_slots);
+    if bg_slots > 0 && !bg_candidates.is_empty() {
+        let total_bg = bg_candidates.len();
+        let take = bg_slots.min(total_bg);
+        for k in 0..take {
+            let idx = (k * total_bg + total_bg / 2) / take;
+            let p = bg_candidates[idx.min(total_bg - 1)];
+            let slot = keep_tokens.len();
+            keep_tokens.push(7 + p);
+            bg_rep_patches.push((p, slot));
+        }
+    }
+    if keep_tokens.len() != bucket {
+        return None;
+    }
+    let mut tok_to_slot = vec![usize::MAX; 1031];
+    let mut one_pos = Vec::with_capacity(bucket);
+    for (slot, &tok) in keep_tokens.iter().enumerate() {
+        tok_to_slot[tok] = slot;
+        if tok < 7 {
+            one_pos.push([0, 0]);
+        } else {
+            let p = tok - 7;
+            one_pos.push([p / grid + 1, p % grid + 1]);
+        }
+    }
+    let mut restore: Vec<i64> = Vec::with_capacity(1031);
+    for tok in 0..1031 {
+        if tok_to_slot[tok] != usize::MAX {
+            restore.push(tok_to_slot[tok] as i64);
+        } else {
+            let p = tok - 7;
+            let py = (p / grid) as isize;
+            let px = (p % grid) as isize;
+            let mut best_slot = 0usize;
+            let mut best_dist = isize::MAX;
+            for &(rp, rslot) in &bg_rep_patches {
+                let dy = py - (rp / grid) as isize;
+                let dx = px - (rp % grid) as isize;
+                let d2 = dy * dy + dx * dx;
+                if d2 < best_dist {
+                    best_dist = d2;
+                    best_slot = rslot;
+                }
+            }
+            restore.push(best_slot as i64);
+        }
+    }
+    let keep_idx = ops.indices(keep_tokens.into_iter().map(|t| t as i64).collect());
+    let restore_idx = ops.indices(restore);
+    Some(GlobalBgPlan {
+        bucket,
+        keep_idx,
+        restore_idx,
+        one_pos,
+    })
 }
 
 /// Build active 2x2 Winograd tile index tensors for resolutions `256` (`128x128` tiles)

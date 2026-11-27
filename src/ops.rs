@@ -33,6 +33,9 @@ pub struct Ops {
     pub device_resident: bool,
     pub fusion_batch: usize,
     pub decoder_group_batch: usize,
+    /// Global attention background compaction mode: 0 = off (exact), 1 = asymmetric (compact Q/MLP, exact KV), 2 = symmetric (compact QKV/MLP).
+    pub global_bg_mode: u8,
+    pub global_bg_halo: usize,
     winograd_weights: RefCell<HashMap<String, Tensor<3>>>,
     winograd_weight_bytes: Cell<usize>,
     sparse_tiles: RefCell<HashMap<usize, Tensor<1>>>,
@@ -346,6 +349,8 @@ impl Ops {
             device_resident: true,
             fusion_batch: 9,
             decoder_group_batch: 8,
+            global_bg_mode: 1,
+            global_bg_halo: 1,
             winograd_weights: RefCell::new(HashMap::new()),
             winograd_weight_bytes: Cell::new(0),
             sparse_tiles: RefCell::new(HashMap::new()),
@@ -1580,7 +1585,7 @@ impl Ops {
     }
 
     pub fn experiment_report(&self) -> serde_json::Value {
-        serde_json::json!({"gemm_convolutions":self.gemm_convolutions,"fused_resize_conv":self.fused_resize_conv,"flash_attention":self.flash_attention,"fast_flash_tiles":self.fast_flash_tiles,"device_resident":self.device_resident,"fusion_batch":self.fusion_batch,"decoder_group_batch":self.decoder_group_batch,"wide_wavelet_fusion":self.wide_wavelet_fusion,"conv_workspace_mib":self.conv_workspace_mib,"conv_queue_depth":self.conv_queue_depth,"attention_query_chunk":self.attention_query_chunk,"mlp_chunk_tokens":self.mlp_chunk_tokens,"pool_cache_mib":self.pool_cache_mib,"direct_convolutions":self.direct_convolutions,"fused_conv_activation":self.fused_conv_activation,"conv_layer_window":self.conv_layer_window,"winograd_convolutions":self.winograd_convolutions,"winograd_cached_weight_bytes":self.winograd_weight_bytes.get(),"native_linears":self.native_linears,"packed_attention":self.packed_attention,"packed_pbr_heads":self.packed_pbr_heads,"fused_pbr_projection":self.fused_pbr_projection,"routes":*self.routes.borrow()})
+        serde_json::json!({"gemm_convolutions":self.gemm_convolutions,"fused_resize_conv":self.fused_resize_conv,"flash_attention":self.flash_attention,"fast_flash_tiles":self.fast_flash_tiles,"device_resident":self.device_resident,"fusion_batch":self.fusion_batch,"decoder_group_batch":self.decoder_group_batch,"global_bg_mode":self.global_bg_mode,"global_bg_halo":self.global_bg_halo,"wide_wavelet_fusion":self.wide_wavelet_fusion,"conv_workspace_mib":self.conv_workspace_mib,"conv_queue_depth":self.conv_queue_depth,"attention_query_chunk":self.attention_query_chunk,"mlp_chunk_tokens":self.mlp_chunk_tokens,"pool_cache_mib":self.pool_cache_mib,"direct_convolutions":self.direct_convolutions,"fused_conv_activation":self.fused_conv_activation,"conv_layer_window":self.conv_layer_window,"winograd_convolutions":self.winograd_convolutions,"winograd_cached_weight_bytes":self.winograd_weight_bytes.get(),"native_linears":self.native_linears,"packed_attention":self.packed_attention,"packed_pbr_heads":self.packed_pbr_heads,"fused_pbr_projection":self.fused_pbr_projection,"routes":*self.routes.borrow()})
     }
 
     pub fn timing_summary(&self) -> String {
