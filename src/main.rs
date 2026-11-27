@@ -203,6 +203,9 @@ enum Command {
         normalization: String,
         #[arg(long, default_value_t = 5632)]
         max_resolution: usize,
+        /// Round cropped ROI resolution UP to the next multiple of 512 instead of flooring (sharper, more blocks).
+        #[arg(long)]
+        ceil_resolution: bool,
         #[arg(long,value_delimiter=',',default_value="exr,png",value_parser=["exr","png"])]
         formats: Vec<String>,
         /// Used only when converting .pth weights; never used for inference.
@@ -407,6 +410,7 @@ fn main() -> Result<()> {
         seed,
         normalization,
         max_resolution,
+        ceil_resolution,
         formats,
         python,
     } = cli.command
@@ -524,6 +528,7 @@ fn main() -> Result<()> {
                 images,
                 &prefix,
                 max_resolution,
+                ceil_resolution,
                 dtype,
                 &normalization,
                 rng.as_mut().expect("rng"),
@@ -570,6 +575,7 @@ fn main() -> Result<()> {
                     images,
                     &next_prefix,
                     max_resolution,
+                    ceil_resolution,
                     dtype,
                     &next_norm,
                     &mut next_rng,

@@ -135,12 +135,98 @@ fn area(src: &[f32], size: usize, c: usize, w: usize, h: usize) -> Vec<f32> {
     out
 }
 
+/// Smooth mask-aware bilinear upsampling used when reconstructing a cropped ROI larger
+/// than the inference grid (`w > size` or `h > size`), avoiding the nearest-neighbor
+/// stair-stepping produced by `INTER_AREA` upscaling and preventing dark background halos.
+fn upsample_bilinear_masked(
+    src: &[f32],
+    mask: &[bool],
+    size: usize,
+    c: usize,
+    w: usize,
+    h: usize,
+) -> Vec<f32> {
+    let mut out = vec![0.0f32; w * h * c];
+    let sx = size as f64 / w as f64;
+    let sy = size as f64 / h as f64;
+    let max_i = (size - 1) as isize;
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(h.max(1));
+    let rows_per_worker = h.div_ceil(workers);
+    let row_stride = w * c;
+    std::thread::scope(|s| {
+        for (chunk_idx, out_chunk) in out.chunks_mut(rows_per_worker * row_stride).enumerate() {
+            let y_base = chunk_idx * rows_per_worker;
+            let y_count = out_chunk.len() / row_stride;
+            s.spawn(move || {
+                for local_y in 0..y_count {
+                    let y = y_base + local_y;
+                    let fy = (y as f64 + 0.5) * sy - 0.5;
+                    let y0_i = fy.floor() as isize;
+                    let wy1 = fy - y0_i as f64;
+                    let wy0 = 1.0 - wy1;
+                    let y0 = y0_i.clamp(0, max_i) as usize;
+                    let y1 = (y0_i + 1).clamp(0, max_i) as usize;
+                    let dst_row = &mut out_chunk[local_y * row_stride..(local_y + 1) * row_stride];
+                    for x in 0..w {
+                        let fx = (x as f64 + 0.5) * sx - 0.5;
+                        let x0_i = fx.floor() as isize;
+                        let wx1 = fx - x0_i as f64;
+                        let wx0 = 1.0 - wx1;
+                        let x0 = x0_i.clamp(0, max_i) as usize;
+                        let x1 = (x0_i + 1).clamp(0, max_i) as usize;
+                        let pts = [
+                            (y0 * size + x0, wy0 * wx0),
+                            (y0 * size + x1, wy0 * wx1),
+                            (y1 * size + x0, wy1 * wx0),
+                            (y1 * size + x1, wy1 * wx1),
+                        ];
+                        let mut wsum = 0.0f64;
+                        let mut acc = [0.0f64; 4];
+                        for (idx, wt) in pts {
+                            if mask[idx] {
+                                wsum += wt;
+                                let base = idx * c;
+                                for ch in 0..c {
+                                    acc[ch] += src[base + ch] as f64 * wt;
+                                }
+                            }
+                        }
+                        let dst = &mut dst_row[x * c..(x + 1) * c];
+                        if wsum > 1e-12 {
+                            let inv = 1.0 / wsum;
+                            for ch in 0..c {
+                                dst[ch] = (acc[ch] * inv) as f32;
+                            }
+                        } else {
+                            // Unmasked pixel fallback: plain bilinear
+                            for (idx, wt) in pts {
+                                let base = idx * c;
+                                for ch in 0..c {
+                                    dst[ch] += (src[base + ch] as f64 * wt) as f32;
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+    out
+}
+
 pub fn save(map: &Map, input: &Input, out: &Path, formats: &[String]) -> Result<()> {
     let [ys, ye, xs, xe] = input.roi;
     let w = xe - xs;
     let h = ye - ys;
     let c = map.channels;
-    let mut crop = area(&map.values, input.size, c, w, h);
+    let mut crop = if w > input.size || h > input.size {
+        upsample_bilinear_masked(&map.values, &input.mask, input.size, c, w, h)
+    } else {
+        area(&map.values, input.size, c, w, h)
+    };
     let normal = map.name == "normal";
     for p in crop.chunks_exact_mut(c) {
         if normal {

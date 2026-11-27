@@ -178,6 +178,7 @@ impl Input {
         limit: isize,
         prefix: &str,
         max_resolution: usize,
+        ceil_resolution: bool,
         dtype: FloatDType,
         normalization: &str,
         rng: &mut Rng,
@@ -257,9 +258,13 @@ impl Input {
         let [ys, ye, xs, xe] = roi;
         let rh = ye - ys;
         let rw = xe - xs;
-        let size = ((rh.max(rw) / 512) * 512)
-            .max(512)
-            .min(max_resolution / 512 * 512);
+        let size = (if ceil_resolution {
+            rh.max(rw).div_ceil(512) * 512
+        } else {
+            (rh.max(rw) / 512) * 512
+        })
+        .max(512)
+        .min(max_resolution / 512 * 512);
         let mask: Vec<bool> = resize_cubic(&crop_roi(&original_mask, w, roi, 1), rw, rh, 1, size)
             .into_iter()
             .map(|v| v > 0.5)
