@@ -24,11 +24,13 @@ static DIRECT_CHUNKS: AtomicU64 = AtomicU64::new(0);
 fn store_chunk<F: Float>(
     product: &Tensor<F>,
     bias: &Tensor<F>,
+    active_pixels: &Tensor<f32>,
     out: &mut Tensor<F>,
     start: usize,
     count: usize,
     #[comptime] has_bias: bool,
     #[comptime] leaky: bool,
+    #[comptime] sparse: bool,
 ) {
     let i = usize::cast_from(ABSOLUTE_POS_X + ABSOLUTE_POS_Y * CUBE_COUNT_X * CUBE_DIM_X);
     let channels = product.shape(1);
@@ -46,8 +48,15 @@ fn store_chunk<F: Float>(
         }
         let hw = out.shape(2) * out.shape(3);
         let tile = start + col;
-        let batch = tile / hw;
-        let pixel = tile % hw;
+        let (batch, pixel) = if sparse {
+            let num_active = active_pixels.shape(0);
+            (
+                tile / num_active,
+                usize::cast_from(active_pixels[tile % num_active]),
+            )
+        } else {
+            (tile / hw, tile % hw)
+        };
         out[(batch * channels + ch) * hw + pixel] = value;
     }
 }
@@ -63,6 +72,7 @@ struct DirectOp {
     upsample: bool,
     has_bias: bool,
     leaky: bool,
+    sparse: bool,
 }
 
 impl Operation<FusionCubeRuntime> for DirectOp {
@@ -76,17 +86,35 @@ impl Operation<FusionCubeRuntime> for DirectOp {
         };
         let x = handles.get_float_tensor::<CubeBackend>(&self.desc.inputs[0]);
         let w = handles.get_float_tensor::<CubeBackend>(&self.desc.inputs[1]);
+        let mut next_input = 2usize;
         let bias = if self.has_bias {
-            handles.get_float_tensor::<CubeBackend>(&self.desc.inputs[2])
+            let t = handles.get_float_tensor::<CubeBackend>(&self.desc.inputs[next_input]);
+            next_input += 1;
+            t
         } else {
             w.clone()
+        };
+        let client = x.client.clone();
+        let active_pixels = if self.sparse {
+            let t = handles.get_float_tensor::<CubeBackend>(&self.desc.inputs[next_input]);
+            if t.is_contiguous() {
+                t
+            } else {
+                burn_cubecl::kernel::into_contiguous(t)
+            }
+        } else {
+            empty_device_contiguous_dtype(
+                client.clone(),
+                x.device.clone(),
+                Shape::new([1]),
+                DType::F32,
+            )
         };
         let [b, c, _, _] = x.meta.shape().dims::<4>();
         let [o, _, kh, kw] = w.meta.shape().dims::<4>();
         let oh = (self.height + 2 * self.pad - kh) / self.stride + 1;
         let ow = (self.width + 2 * self.pad - kw) / self.stride + 1;
         let hw = oh * ow;
-        let client = x.client.clone();
         let hardware = &client.properties().hardware;
         let output = empty_device_contiguous_dtype(
             client.clone(),
@@ -123,7 +151,11 @@ impl Operation<FusionCubeRuntime> for DirectOp {
         };
         let pack_grid = grid(c * kh * kw * self.rows)?;
         let dim = CubeDim::new_1d(256);
-        let total = b * hw;
+        let total = if self.sparse {
+            b * active_pixels.meta.shape().dims::<1>()[0]
+        } else {
+            b * hw
+        };
         for start in (0..total).step_by(self.rows) {
             let count = self.rows.min(total - start);
             macro_rules! pack_launch {
@@ -133,6 +165,7 @@ impl Operation<FusionCubeRuntime> for DirectOp {
                         pack_grid.clone(),
                         dim,
                         x.clone().into_tensor_arg(),
+                        active_pixels.clone().into_tensor_arg(),
                         packed.clone().into_tensor_arg(),
                         start,
                         self.height,
@@ -143,6 +176,7 @@ impl Operation<FusionCubeRuntime> for DirectOp {
                         oh,
                         ow,
                         self.upsample,
+                        self.sparse,
                     )
                 };
             }
@@ -173,11 +207,13 @@ impl Operation<FusionCubeRuntime> for DirectOp {
                         dim,
                         product.clone().into_tensor_arg(),
                         bias.clone().into_tensor_arg(),
+                        active_pixels.clone().into_tensor_arg(),
                         output.clone().into_tensor_arg(),
                         start,
                         count,
                         self.has_bias,
                         self.leaky,
+                        self.sparse,
                     )
                 };
             }
@@ -195,6 +231,7 @@ impl Operation<FusionCubeRuntime> for DirectOp {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn direct(
     x: BurnTensor<4>,
     weight: BurnTensor<4>,
@@ -206,6 +243,7 @@ pub fn direct(
     rows: usize,
     upsample: bool,
     leaky: bool,
+    active_pixels: Option<BurnTensor<1>>,
 ) -> Option<BurnTensor<4>> {
     let [b, _, _, _] = x.dims();
     let [o, _, kh, _] = weight.dims();
@@ -215,9 +253,13 @@ pub fn direct(
     let weight = weight.inner().try_into_primitive::<Gpu>().ok()?;
     let client = x.client.clone();
     let has_bias = bias.is_some();
+    let sparse = active_pixels.is_some();
     let mut inputs = vec![x.into_ir(), weight.into_ir()];
     if let Some(bias) = bias {
         inputs.push(bias.inner().try_into_primitive::<Gpu>().ok()?.into_ir());
+    }
+    if let Some(pixels) = active_pixels {
+        inputs.push(pixels.inner().try_into_primitive::<Gpu>().ok()?.into_ir());
     }
     let out = TensorIr::uninit(
         client.create_empty_handle(),
@@ -233,10 +275,11 @@ pub fn direct(
         upsample as usize,
         has_bias as usize,
         leaky as usize,
+        sparse as usize,
     ]
     .map(|n| ScalarIr::UInt(n as u64))
     .to_vec();
-    let desc = CustomOpIr::with_scalars("lino_direct_conv_v1", &inputs, &[out], scalars);
+    let desc = CustomOpIr::with_scalars("lino_direct_conv_v2", &inputs, &[out], scalars);
     let [out] = client
         .register(
             StreamId::current(),
@@ -251,6 +294,7 @@ pub fn direct(
                 upsample,
                 has_bias,
                 leaky,
+                sparse,
             },
         )
         .outputs();
@@ -264,6 +308,7 @@ pub fn direct_stats() -> serde_json::Value {
 #[cube(launch)]
 fn pack<F: Float>(
     x: &Tensor<F>,
+    active_pixels: &Tensor<f32>,
     out: &mut Tensor<F>,
     start: usize,
     #[comptime] height: usize,
@@ -274,6 +319,7 @@ fn pack<F: Float>(
     #[comptime] output_h: usize,
     #[comptime] output_w: usize,
     #[comptime] upsample: bool,
+    #[comptime] sparse: bool,
 ) {
     let i = usize::cast_from(ABSOLUTE_POS_X + ABSOLUTE_POS_Y * CUBE_COUNT_X * CUBE_DIM_X);
     if i < out.len() {
@@ -283,9 +329,26 @@ fn pack<F: Float>(
         let ch = reduction / (kernel * kernel);
         let ky = (reduction / kernel) % kernel;
         let kx = reduction % kernel;
-        let batch = row / (output_h * output_w);
-        let y = ((row / output_w) % output_h) * stride + ky;
-        let xx = (row % output_w) * stride + kx;
+        let batch = if sparse {
+            row / active_pixels.shape(0)
+        } else {
+            row / (output_h * output_w)
+        };
+        let mut py = 0usize;
+        let mut px = 0usize;
+        if sparse {
+            let num_active = active_pixels.shape(0);
+            if batch < x.shape(0) {
+                let spatial = usize::cast_from(active_pixels[row % num_active]);
+                py = spatial / output_w;
+                px = spatial % output_w;
+            }
+        } else {
+            py = (row / output_w) % output_h;
+            px = row % output_w;
+        }
+        let y = py * stride + ky;
+        let xx = px * stride + kx;
         let mut value = F::new(0.0_f32);
         if batch < x.shape(0) && y >= pad && y < height + pad && xx >= pad && xx < width + pad {
             let base = batch * x.stride(0) + ch * x.stride(1);
@@ -363,6 +426,12 @@ impl Operation<FusionCubeRuntime> for PackOp {
         }
         let result =
             empty_device_contiguous_dtype(client.clone(), x.device.clone(), shape, x.dtype);
+        let dummy_active = empty_device_contiguous_dtype(
+            client.clone(),
+            x.device.clone(),
+            Shape::new([1]),
+            DType::F32,
+        );
         let oh = (self.height + 2 * self.pad - self.kernel) / self.stride + 1;
         let ow = (self.width + 2 * self.pad - self.kernel) / self.stride + 1;
         let count = CubeCount::Static(gx as u32, gy as u32, 1);
@@ -374,6 +443,7 @@ impl Operation<FusionCubeRuntime> for PackOp {
                     count,
                     dim,
                     x.into_tensor_arg(),
+                    dummy_active.clone().into_tensor_arg(),
                     result.clone().into_tensor_arg(),
                     self.start,
                     self.height,
@@ -384,6 +454,7 @@ impl Operation<FusionCubeRuntime> for PackOp {
                     oh,
                     ow,
                     self.upsample,
+                    false,
                 )
             };
         }

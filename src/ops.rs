@@ -36,6 +36,7 @@ pub struct Ops {
     winograd_weights: RefCell<HashMap<String, Tensor<3>>>,
     winograd_weight_bytes: Cell<usize>,
     sparse_tiles: RefCell<HashMap<usize, Tensor<1>>>,
+    sparse_output_pixels: RefCell<Option<Tensor<1>>>,
     direct_pending_layers: Cell<usize>,
     direct_pending_bytes: Cell<usize>,
     routes: RefCell<BTreeMap<&'static str, u64>>,
@@ -348,6 +349,7 @@ impl Ops {
             winograd_weights: RefCell::new(HashMap::new()),
             winograd_weight_bytes: Cell::new(0),
             sparse_tiles: RefCell::new(HashMap::new()),
+            sparse_output_pixels: RefCell::new(None),
             direct_pending_layers: Cell::new(0),
             direct_pending_bytes: Cell::new(0),
             wide_wavelet_fusion: false,
@@ -390,12 +392,18 @@ impl Ops {
         self.weights.contains_key(key)
     }
 
-    pub fn set_sparse_tiles(&self, tiles: HashMap<usize, Tensor<1>>) {
+    pub fn set_sparse_tiles(
+        &self,
+        tiles: HashMap<usize, Tensor<1>>,
+        output_pixels: Option<Tensor<1>>,
+    ) {
         *self.sparse_tiles.borrow_mut() = tiles;
+        *self.sparse_output_pixels.borrow_mut() = output_pixels;
     }
 
     pub fn clear_sparse_tiles(&self) {
         self.sparse_tiles.borrow_mut().clear();
+        *self.sparse_output_pixels.borrow_mut() = None;
     }
 
     pub fn linear(&self, x: Tensor<3>, p: &str) -> Tensor<3> {
@@ -758,8 +766,21 @@ impl Ops {
         let oh = (h + 2 * pad - kh) / stride + 1;
         let ow = (w + 2 * pad - kw) / stride + 1;
         let hw = oh * ow;
+        let active_pixels = if self.direct_convolutions && upsample && oh == 256 && ow == 256 {
+            self.sparse_output_pixels.borrow().clone()
+        } else {
+            None
+        };
         let bytes = if self.dtype == FloatDType::F32 { 4 } else { 2 };
-        let total_rows = if self.direct_convolutions { b * hw } else { hw };
+        let total_rows = if self.direct_convolutions {
+            if let Some(ref a) = active_pixels {
+                b * a.dims()[0]
+            } else {
+                b * hw
+            }
+        } else {
+            hw
+        };
         let limit = (self.conv_workspace_mib * 1024 * 1024 / (reduction * bytes))
             .max(1)
             .min(total_rows.next_power_of_two());
@@ -767,6 +788,7 @@ impl Ops {
         if self.direct_convolutions {
             let bias_key = format!("{p}.bias");
             let bias = self.has(&bias_key).then(|| self.w::<1>(&bias_key));
+            let is_sparse = active_pixels.is_some();
             if let Some(out) = crate::conv_gemm::direct(
                 x.clone(),
                 weight.clone(),
@@ -778,12 +800,20 @@ impl Ops {
                 rows,
                 upsample,
                 leaky,
+                active_pixels,
             ) {
                 *self
                     .routes
                     .borrow_mut()
                     .entry("direct_conv_layers")
                     .or_default() += 1;
+                if is_sparse {
+                    *self
+                        .routes
+                        .borrow_mut()
+                        .entry("sparse_direct_conv_layers")
+                        .or_default() += 1;
+                }
                 self.submit_direct_workspace(rows * (reduction + o) * bytes);
                 return if let Some(res) = residual {
                     res + out
@@ -1313,15 +1343,15 @@ impl Ops {
         out
     }
 
-    pub fn rotary_cached(
+    pub fn rope_tables(
         &self,
-        x: Tensor<4>,
+        b: usize,
+        n: usize,
+        d: usize,
         pos_key: Option<&str>,
         max_hint: Option<usize>,
         positions: &[[usize; 2]],
-    ) -> Tensor<4> {
-        let _timer = self.span("rotary");
-        let [b, _, n, d] = x.dims();
+    ) -> (Tensor<1>, Tensor<1>) {
         let half = d / 2;
         let quarter = d / 4;
         let maximum =
@@ -1360,6 +1390,109 @@ impl Ops {
         let pos = self.constant(key, || {
             positions.iter().flat_map(|p| p.map(|x| x as f32)).collect()
         });
+        (lut, pos)
+    }
+
+    pub fn qkv_split_norm_rope(
+        &self,
+        qkv: Tensor<3>,
+        p: &str,
+        pos: Option<(&str, &[[usize; 2]])>,
+    ) -> (Tensor<4>, Tensor<4>, Tensor<4>) {
+        let [b, n, _] = qkv.dims();
+        if !self.reference_kernels {
+            let _timer = self.span("qkv_prep");
+            let norm_rope = pos.map(|(pos_key, pos_slice)| {
+                let (lut, pos_t) = self.rope_tables(b, n, 64, Some(pos_key), Some(32), pos_slice);
+                (
+                    self.w::<1>(&format!("{p}.attn.q_norm.weight")),
+                    self.w::<1>(&format!("{p}.attn.q_norm.bias")),
+                    self.w::<1>(&format!("{p}.attn.k_norm.weight")),
+                    self.w::<1>(&format!("{p}.attn.k_norm.bias")),
+                    lut,
+                    pos_t,
+                    1e-5,
+                )
+            });
+            if let Some(out) = crate::fast_norm::qkv_split_norm_rope(qkv.clone(), 6, norm_rope) {
+                *self
+                    .routes
+                    .borrow_mut()
+                    .entry("fused_qkv_prep")
+                    .or_default() += 1;
+                return out;
+            }
+        }
+        let qkv = qkv.reshape([b, n, 18, 64]).swap_dims(1, 2);
+        let mut q = qkv.clone().slice([0..b, 0..6, 0..n, 0..64]);
+        let mut k = qkv.clone().slice([0..b, 6..12, 0..n, 0..64]);
+        let v = qkv.slice([0..b, 12..18, 0..n, 0..64]);
+        if let Some((pos_key, pos_slice)) = pos {
+            q = self.norm(q, &format!("{p}.attn.q_norm"), 1e-5);
+            k = self.norm(k, &format!("{p}.attn.k_norm"), 1e-5);
+            q = self.rotary_cached(q, Some(pos_key), Some(32), pos_slice);
+            k = self.rotary_cached(k, Some(pos_key), Some(32), pos_slice);
+        }
+        (q, k, v)
+    }
+
+    pub fn stage_cat_norm_nchw(
+        &self,
+        t0: &Tensor<3>,
+        t1: &Tensor<3>,
+        t2: &Tensor<3>,
+        t3: &Tensor<3>,
+        norm_prefix: &str,
+        start_stream: usize,
+        count_streams: usize,
+    ) -> Tensor<4> {
+        if !self.reference_kernels {
+            let _timer = self.span("stage_norm_nchw");
+            if let Some(out) = crate::fast_norm::stage_cat_norm_nchw(
+                t0.clone(),
+                t1.clone(),
+                t2.clone(),
+                t3.clone(),
+                self.w::<1>(&format!("{norm_prefix}.weight")),
+                self.w::<1>(&format!("{norm_prefix}.bias")),
+                start_stream,
+                count_streams,
+                1e-5,
+            ) {
+                *self
+                    .routes
+                    .borrow_mut()
+                    .entry("fused_stage_norm_nchw")
+                    .or_default() += 1;
+                return out;
+            }
+        }
+        let end = start_stream + count_streams;
+        let cat = Tensor::cat(
+            [t0, t1, t2, t3]
+                .iter()
+                .map(|z| (*z).clone().slice([start_stream..end, 7..1031, 0..384]))
+                .collect(),
+            2,
+        );
+        self.norm(cat, norm_prefix, 1e-5)
+            .reshape([count_streams, 32, 32, 384, 2, 2])
+            .permute([0, 3, 1, 4, 2, 5])
+            .reshape([count_streams, 384, 64, 64])
+    }
+
+    pub fn rotary_cached(
+        &self,
+        x: Tensor<4>,
+        pos_key: Option<&str>,
+        max_hint: Option<usize>,
+        positions: &[[usize; 2]],
+    ) -> Tensor<4> {
+        let _timer = self.span("rotary");
+        let [b, _, n, d] = x.dims();
+        let half = d / 2;
+        let quarter = d / 4;
+        let (lut, pos) = self.rope_tables(b, n, d, pos_key, max_hint, positions);
         if !self.reference_kernels {
             if let Some(out) = crate::geometry::rope(x.clone(), lut.clone(), pos) {
                 return out;

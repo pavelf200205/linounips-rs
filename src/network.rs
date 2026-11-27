@@ -40,24 +40,8 @@ impl Network {
     ) -> Tensor<3> {
         let [b, n, c] = x.dims();
         let z = self.ops.norm(x.clone(), &format!("{p}.norm1"), eps);
-        let qkv = self
-            .ops
-            .linear(z, &format!("{p}.attn.qkv"))
-            .reshape([b, n, 18, 64])
-            .swap_dims(1, 2);
-        let mut q = qkv.clone().slice([0..b, 0..6, 0..n, 0..64]);
-        let mut k = qkv.clone().slice([0..b, 6..12, 0..n, 0..64]);
-        let v = qkv.slice([0..b, 12..18, 0..n, 0..64]);
-        if let Some((pos_key, pos_slice)) = pos {
-            q = self.ops.norm(q, &format!("{p}.attn.q_norm"), 1e-5);
-            k = self.ops.norm(k, &format!("{p}.attn.k_norm"), 1e-5);
-            q = self
-                .ops
-                .rotary_cached(q, Some(pos_key), Some(32), pos_slice);
-            k = self
-                .ops
-                .rotary_cached(k, Some(pos_key), Some(32), pos_slice);
-        }
+        let qkv = self.ops.linear(z, &format!("{p}.attn.qkv"));
+        let (q, k, v) = self.ops.qkv_split_norm_rope(qkv, p, pos);
         let attn = self.ops.attention(q, k, v, 1.0 / 8.0);
         let x = self.ops.linear_residual(
             attn,
@@ -321,32 +305,32 @@ impl Network {
                 light_batch,
             );
             x = y.swap_dims(0, 1);
-            // Pre-normalize with fusion.norm and reshape to [stream, 384, 64, 64] in batches
+            // Pre-normalize with fusion.norm and reshape to [stream, 384, 64, 64]
             // before capturing to CPU (or retaining on GPU) so fusion receives ready-to-convolve maps.
+            let norm_name = format!("{F}.norm");
             if keep_on_device {
-                let mut spatial_chunks = Vec::with_capacity(n.div_ceil(capture_batch));
-                for f in (0..n).step_by(capture_batch) {
-                    let end = (f + capture_batch).min(n);
-                    let b_cat = end - f;
-                    let cat = Tensor::cat(
-                        [&frame, &light1, &global, &x]
-                            .iter()
-                            .map(|z| (*z).clone().slice([f..end, 7..1031, 0..384]))
-                            .collect(),
-                        2,
-                    );
-                    let spatial = self
-                        .ops
-                        .norm(cat, &format!("{F}.norm"), 1e-5)
-                        .reshape([b_cat, 32, 32, 384, 2, 2])
-                        .permute([0, 3, 1, 4, 2, 5])
-                        .reshape([b_cat, 384, 64, 64]);
-                    spatial_chunks.push(spatial);
-                }
-                let stage_t = if spatial_chunks.len() == 1 {
-                    spatial_chunks.pop().unwrap()
+                let stage_t = if !self.ops.reference_kernels {
+                    self.ops
+                        .stage_cat_norm_nchw(&frame, &light1, &global, &x, &norm_name, 0, n)
                 } else {
-                    Tensor::cat(spatial_chunks, 0)
+                    let mut spatial_chunks = Vec::with_capacity(n.div_ceil(capture_batch));
+                    for f in (0..n).step_by(capture_batch) {
+                        let end = (f + capture_batch).min(n);
+                        spatial_chunks.push(self.ops.stage_cat_norm_nchw(
+                            &frame,
+                            &light1,
+                            &global,
+                            &x,
+                            &norm_name,
+                            f,
+                            end - f,
+                        ));
+                    }
+                    if spatial_chunks.len() == 1 {
+                        spatial_chunks.pop().unwrap()
+                    } else {
+                        Tensor::cat(spatial_chunks, 0)
+                    }
                 };
                 self.ops.boundary();
                 stages.push(EitherStage::Device(stage_t));
@@ -354,20 +338,15 @@ impl Network {
                 let mut packed = Packed::empty(self.ops.dtype, n * 384 * 64 * 64);
                 for f in (0..n).step_by(capture_batch) {
                     let end = (f + capture_batch).min(n);
-                    let b_cat = end - f;
-                    let cat = Tensor::cat(
-                        [&frame, &light1, &global, &x]
-                            .iter()
-                            .map(|z| (*z).clone().slice([f..end, 7..1031, 0..384]))
-                            .collect(),
-                        2,
+                    let spatial = self.ops.stage_cat_norm_nchw(
+                        &frame,
+                        &light1,
+                        &global,
+                        &x,
+                        &norm_name,
+                        f,
+                        end - f,
                     );
-                    let spatial = self
-                        .ops
-                        .norm(cat, &format!("{F}.norm"), 1e-5)
-                        .reshape([b_cat, 32, 32, 384, 2, 2])
-                        .permute([0, 3, 1, 4, 2, 5])
-                        .reshape([b_cat, 384, 64, 64]);
                     packed.append(self.ops.capture(spatial));
                 }
                 stages.push(EitherStage::Host(packed));
@@ -613,18 +592,27 @@ impl Network {
             && fg_feature_bytes <= 512 * 1024 * 1024
             && foreground.len() < 512 * 512
             && !self.ops.reference_kernels;
-        let sparse_map = if !self.ops.reference_kernels
-            && self.ops.winograd_convolutions
-            && self.ops.device_resident
+        let (sparse_map, sparse_output_pixels) = if !self.ops.reference_kernels
+            && self.ops.memory_optimizations
             && !foreground.is_empty()
             && foreground.len() < 512 * 512
         {
-            build_sparse_tile_map(foreground, &self.ops.device)
+            let tiles = if self.ops.winograd_convolutions {
+                build_sparse_tile_map(foreground, &self.ops.device)
+            } else {
+                std::collections::HashMap::new()
+            };
+            let out_px = if self.ops.direct_convolutions && self.ops.fused_resize_conv {
+                build_sparse_output_pixels(foreground, &self.ops.device)
+            } else {
+                None
+            };
+            (tiles, out_px)
         } else {
-            std::collections::HashMap::new()
+            (std::collections::HashMap::new(), None)
         };
         let stages = self.backbone(images, "canonical", can_resident);
-        self.ops.set_sparse_tiles(sparse_map);
+        self.ops.set_sparse_tiles(sparse_map, sparse_output_pixels);
         crate::progress::message(format!(
             "  [canonical] running multi-scale fusion ({n_lights} lights)..."
         ));
@@ -1098,6 +1086,77 @@ fn build_sparse_tile_map(
         }
     }
     map
+}
+
+/// Build active `256x256` output pixel indices for `output_conv1` (`conv_upsampled`),
+/// dilated by `r_px = 7` pixels (exact receptive field of 21x21 Gaussian at 512x512 plus
+/// bilinear canonical upsampling is 6 pixels at 256x256; 7 adds 1 pixel of safety margin).
+fn build_sparse_output_pixels(
+    foreground: &[usize],
+    device: &burn::tensor::Device,
+) -> Option<Tensor<1>> {
+    use burn::tensor::{FloatDType, TensorCreationOptions, TensorData};
+    let grid = 256usize;
+    let r_px = 7isize;
+    let mut base = vec![false; grid * grid];
+    for &px in foreground {
+        let py = (px / 512) >> 1;
+        let pxx = (px % 512) >> 1;
+        base[py * grid + pxx] = true;
+    }
+    let mut horiz = vec![false; grid * grid];
+    for y in 0..grid {
+        let row = y * grid;
+        let mut active = 0isize;
+        for x in 0..=(r_px as usize).min(grid - 1) {
+            if base[row + x] {
+                active += 1;
+            }
+        }
+        for x in 0..grid {
+            horiz[row + x] = active > 0;
+            let rem = x as isize - r_px;
+            if rem >= 0 && base[row + rem as usize] {
+                active -= 1;
+            }
+            let add = x as isize + r_px + 1;
+            if add < grid as isize && base[row + add as usize] {
+                active += 1;
+            }
+        }
+    }
+    let mut indices: Vec<f32> = Vec::new();
+    for x in 0..grid {
+        let mut active = 0isize;
+        for y in 0..=(r_px as usize).min(grid - 1) {
+            if horiz[y * grid + x] {
+                active += 1;
+            }
+        }
+        for y in 0..grid {
+            if active > 0 {
+                indices.push((y * grid + x) as f32);
+            }
+            let rem = y as isize - r_px;
+            if rem >= 0 && horiz[rem as usize * grid + x] {
+                active -= 1;
+            }
+            let add = y as isize + r_px + 1;
+            if add < grid as isize && horiz[add as usize * grid + x] {
+                active += 1;
+            }
+        }
+    }
+    indices.sort_by(|a, b| a.total_cmp(b));
+    if !indices.is_empty() && indices.len() * 10 <= 8 * grid * grid {
+        let len = indices.len();
+        Some(Tensor::<1>::from_data(
+            TensorData::new(indices, [len]),
+            TensorCreationOptions::new(device.clone()).with_dtype(FloatDType::F32.into()),
+        ))
+    } else {
+        None
+    }
 }
 
 // Haar signs follow PyWavelets db1: LL, high-Y/low-X, low-Y/high-X, HH.
