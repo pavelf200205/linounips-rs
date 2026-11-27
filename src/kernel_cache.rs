@@ -80,7 +80,8 @@ pub fn configure(root: Option<&Path>, enabled: bool) -> Result<KernelCache> {
         };
         std::fs::create_dir_all(&root)?;
         config.environment.path = CacheConfig::Directory(root.join("runtime"));
-        config.environment.name = format!("lino-v1-{}", env!("LINO_REVISION"));
+        config.environment.name = std::env::var("LINO_CACHE_NAMESPACE")
+            .unwrap_or_else(|_| "lino-v2-kernels".to_owned());
         config.compilation.cache = true;
         config.autotune.disable_cache = false;
         config.throughput.disable_cache = false;

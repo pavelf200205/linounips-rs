@@ -661,7 +661,7 @@ impl Network {
         let fg_feature_bytes = foreground.len() * n_lights * 256 * elem_bytes;
         let can_resident = self.ops.device_resident
             && n_lights <= 24
-            && fg_feature_bytes <= 512 * 1024 * 1024
+            && fg_feature_bytes <= 1600 * 1024 * 1024
             && foreground.len() < 512 * 512
             && !self.ops.reference_kernels;
         let (sparse_map, sparse_output_pixels) = if !self.ops.reference_kernels

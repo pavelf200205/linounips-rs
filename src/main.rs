@@ -472,7 +472,7 @@ fn main() -> Result<()> {
         _ => 0,
     };
     ops.global_bg_halo = cli.global_bg_halo;
-    let net = network::Network {
+    let mut net = network::Network {
         ops,
         pbr,
         encoder_batch,
@@ -584,6 +584,15 @@ fn main() -> Result<()> {
                 Map::new("roughness", 1, input.size),
                 Map::new("metallic", 1, input.size),
             ]);
+        }
+        if discrete_gpu {
+            let auto_batch = n.div_ceil(n.div_ceil(12)).max(1);
+            if cli.encoder_batch.is_none() {
+                net.encoder_batch = auto_batch;
+            }
+            if cli.fusion_batch.is_none() {
+                net.ops.fusion_batch = auto_batch;
+            }
         }
         progress::message(format!(
             "{}: {n} lights, {}px, {} interleaved blocks (loaded in {input_seconds:.2}s)",
@@ -746,6 +755,15 @@ fn main() -> Result<()> {
                     drop(rgb);
                     let gather_batch = |g_start: usize, g_end: usize, count: usize| {
                         let g_count = g_end - g_start;
+                        let g_pad = if decoder_group_batch > 1
+                            && g_count < decoder_group_batch
+                            && !cli.legacy_decoder
+                            && !cli.legacy_fast_path
+                        {
+                            decoder_group_batch
+                        } else {
+                            g_count
+                        };
                         let pad_pixels = if !cli.legacy_decoder
                             && !cli.legacy_device_padding
                             && !cli.legacy_fast_path
@@ -754,8 +772,8 @@ fn main() -> Result<()> {
                         } else {
                             count
                         };
-                        let mut colors = host::Packed::empty(dtype, g_count * pad_pixels * n * 3);
-                        let mut feats = host::Packed::empty(dtype, g_count * pad_pixels * n * 256);
+                        let mut colors = host::Packed::empty(dtype, g_pad * pad_pixels * n * 3);
+                        let mut feats = host::Packed::empty(dtype, g_pad * pad_pixels * n * 256);
                         for &(s_off, s_cnt) in &group_slices[g_start..g_end] {
                             let (c, f) = gather_samples(
                                 &rgb_pixel_major,
@@ -771,23 +789,28 @@ fn main() -> Result<()> {
                                 feats.pad_to(feats.len() + (pad_pixels - s_cnt) * n * 256);
                             }
                         }
-                        (colors, feats, g_count, pad_pixels)
+                        if g_pad > g_count {
+                            colors.pad_to(g_pad * pad_pixels * n * 3);
+                            feats.pad_to(g_pad * pad_pixels * n * 256);
+                        }
+                        (colors, feats, g_count, g_pad, pad_pixels)
                     };
                     let mut prefetched = None;
                     for (bi, &(g_start, g_end, count)) in batches.iter().enumerate() {
                         let px_off = group_slices[g_start].0;
-                        let (colors, f, g_count, pad_pixels) = prefetched.take().unwrap_or_else(|| {
-                            let _timer = net.ops.span("decoder/host_gather");
-                            gather_batch(g_start, g_end, count)
-                        });
+                        let (colors, f, g_count, g_pad, pad_pixels) =
+                            prefetched.take().unwrap_or_else(|| {
+                                let _timer = net.ops.span("decoder/host_gather");
+                                gather_batch(g_start, g_end, count)
+                            });
                         let (colors, f) = {
                             let _timer = net.ops.span("decoder/input_upload");
                             (
-                                colors.into_tensor([g_count * pad_pixels, n, 3], &net.ops.device),
-                                f.into_tensor([g_count * pad_pixels, n, 256], &net.ops.device),
+                                colors.into_tensor([g_pad * pad_pixels, n, 3], &net.ops.device),
+                                f.into_tensor([g_pad * pad_pixels, n, 256], &net.ops.device),
                             )
                         };
-                        let predictions = net.decode_groups(colors, f, g_count, count);
+                        let predictions = net.decode_groups(colors, f, g_pad, count);
                         {
                             let _timer = net.ops.span("decoder/submit");
                             net.ops.boundary();
@@ -799,9 +822,16 @@ fn main() -> Result<()> {
                         }
                         {
                             let total_ch: usize = predictions.maps.iter().map(|(_, c)| *c).sum();
+                            let valid_tensor = if g_pad > g_count {
+                                predictions
+                                    .tensor
+                                    .slice([0..g_count, 0..count, 0..total_ch])
+                            } else {
+                                predictions.tensor
+                            };
                             let combined = {
                                 let _timer = net.ops.span("decoder/output_readback");
-                                read(predictions.tensor)
+                                read(valid_tensor)
                             };
                             let _scatter = net.ops.span("decoder/output_scatter");
                             let set = &shuffled_ids[px_off..px_off + g_count * count];
