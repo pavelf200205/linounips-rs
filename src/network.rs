@@ -660,7 +660,7 @@ impl Network {
         let elem_bytes = if self.ops.dtype == FloatDType::F32 { 4 } else { 2 };
         let fg_feature_bytes = foreground.len() * n_lights * 256 * elem_bytes;
         let can_resident = self.ops.device_resident
-            && n_lights <= 24
+            && n_lights <= 32
             && fg_feature_bytes <= 1600 * 1024 * 1024
             && foreground.len() < 512 * 512
             && !self.ops.reference_kernels;
